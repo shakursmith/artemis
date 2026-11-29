@@ -387,7 +387,7 @@ func TestGetBusiness_IncludesBrandingFields(t *testing.T) {
 	heroImageURL := "https://cdn.example.com/hero.jpg"
 
 	business, _ := db.CreateBusiness(database, "Branded Cafe", &ownerName)
-	db.UpdateBusiness(database, business.ID, "Branded Cafe", &ownerName, &welcomeMsg, &website, &phone, &logoURL, &accentColor, &heroImageURL, nil)
+	db.UpdateBusiness(database, business.ID, "Branded Cafe", &ownerName, &welcomeMsg, &website, &phone, &logoURL, &accentColor, &heroImageURL, nil, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/business/"+business.ID, nil)
 	req.SetPathValue("id", business.ID)
@@ -534,7 +534,7 @@ func TestUpdateBusiness_ClearDescription(t *testing.T) {
 	// Create a business with a description, then clear it
 	business, _ := db.CreateBusiness(database, "Coffee Shop", nil)
 	desc := "A cool shop"
-	db.UpdateBusiness(database, business.ID, "Coffee Shop", nil, nil, nil, nil, nil, nil, nil, &desc)
+	db.UpdateBusiness(database, business.ID, "Coffee Shop", nil, nil, nil, nil, nil, nil, nil, &desc, nil)
 
 	// Update with null description to clear it
 	body := `{"name": "Coffee Shop"}`
@@ -560,7 +560,7 @@ func TestGetBusiness_IncludesDescription(t *testing.T) {
 
 	business, _ := db.CreateBusiness(database, "Described Cafe", nil)
 	desc := "Best coffee in town"
-	db.UpdateBusiness(database, business.ID, "Described Cafe", nil, nil, nil, nil, nil, nil, nil, &desc)
+	db.UpdateBusiness(database, business.ID, "Described Cafe", nil, nil, nil, nil, nil, nil, nil, &desc, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/business/"+business.ID, nil)
 	req.SetPathValue("id", business.ID)

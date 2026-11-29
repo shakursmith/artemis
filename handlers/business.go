@@ -44,6 +44,7 @@ type businessDetailResponse struct {
 	LogoURL        *string       `json:"logoUrl,omitempty"`
 	AccentColor    *string       `json:"accentColor,omitempty"`
 	HeroImageURL   *string       `json:"heroImageUrl,omitempty"`
+	FeaturesJSON   *string       `json:"featuresJson,omitempty"` // JSON object of feature flags (e.g. {"menuEnabled":true,...})
 	Locations      []db.Location `json:"locations"`
 	CreatedAt      string        `json:"createdAt"`
 	UpdatedAt      string        `json:"updatedAt"`
@@ -53,13 +54,14 @@ type businessDetailResponse struct {
 type updateBusinessRequest struct {
 	Name           string  `json:"name"`
 	OwnerName      *string `json:"ownerName,omitempty"`
-	Description    *string `json:"description,omitempty"` // Short business description (max 200 chars)
+	Description    *string `json:"description,omitempty"`    // Short business description (max 200 chars)
 	WelcomeMessage *string `json:"welcomeMessage,omitempty"`
 	Website        *string `json:"website,omitempty"`
 	Phone          *string `json:"phone,omitempty"`
 	LogoURL        *string `json:"logoUrl,omitempty"`
 	AccentColor    *string `json:"accentColor,omitempty"`
 	HeroImageURL   *string `json:"heroImageUrl,omitempty"`
+	FeaturesJSON   *string `json:"featuresJson,omitempty"` // JSON object of feature flags (e.g. {"menuEnabled":true,...})
 }
 
 // =============================================================================
@@ -102,7 +104,7 @@ func (h *BusinessHandler) HandleCreateBusiness(w http.ResponseWriter, r *http.Re
 	// If a description was provided, persist it via an update since CreateBusiness
 	// doesn't accept all optional fields.
 	if req.Description != nil {
-		business, err = db.UpdateBusiness(h.DB, business.ID, business.Name, business.OwnerName, business.WelcomeMessage, business.Website, business.Phone, business.LogoURL, business.AccentColor, business.HeroImageURL, req.Description)
+		business, err = db.UpdateBusiness(h.DB, business.ID, business.Name, business.OwnerName, business.WelcomeMessage, business.Website, business.Phone, business.LogoURL, business.AccentColor, business.HeroImageURL, req.Description, business.FeaturesJSON)
 		if err != nil {
 			log.Printf("❌ Business create: failed to set description: %v", err)
 			writeError(w, http.StatusInternalServerError, "Failed to create business")
@@ -161,6 +163,7 @@ func (h *BusinessHandler) HandleGetBusiness(w http.ResponseWriter, r *http.Reque
 		LogoURL:        business.LogoURL,
 		AccentColor:    business.AccentColor,
 		HeroImageURL:   business.HeroImageURL,
+		FeaturesJSON:   business.FeaturesJSON,
 		Locations:      locations,
 		CreatedAt:      business.CreatedAt.Format("2006-01-02T15:04:05Z"),
 		UpdatedAt:      business.UpdatedAt.Format("2006-01-02T15:04:05Z"),
@@ -215,7 +218,7 @@ func (h *BusinessHandler) HandleUpdateBusiness(w http.ResponseWriter, r *http.Re
 	}
 
 	// Update the business
-	business, err := db.UpdateBusiness(h.DB, id, req.Name, req.OwnerName, req.WelcomeMessage, req.Website, req.Phone, req.LogoURL, req.AccentColor, req.HeroImageURL, req.Description)
+	business, err := db.UpdateBusiness(h.DB, id, req.Name, req.OwnerName, req.WelcomeMessage, req.Website, req.Phone, req.LogoURL, req.AccentColor, req.HeroImageURL, req.Description, req.FeaturesJSON)
 	if err != nil {
 		if isNotFound(err) {
 			writeError(w, http.StatusNotFound, "Business not found")

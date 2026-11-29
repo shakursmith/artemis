@@ -540,11 +540,11 @@ func ListBusinesses(db *sql.DB) ([]Business, error) {
 // UpdateBusiness changes the name, owner name, and branding fields of an existing business.
 // All fields are updated together; use nil for optional fields to leave them unchanged would require
 // a different approach, but for simplicity we update all fields as provided in the contract.
-func UpdateBusiness(db *sql.DB, id string, name string, ownerName *string, welcomeMessage *string, website *string, phone *string, logoURL *string, accentColor *string, heroImageURL *string, description *string) (*Business, error) {
+func UpdateBusiness(db *sql.DB, id string, name string, ownerName *string, welcomeMessage *string, website *string, phone *string, logoURL *string, accentColor *string, heroImageURL *string, description *string, featuresJSON *string) (*Business, error) {
 	now := time.Now().UTC()
 	result, err := db.Exec(
-		"UPDATE businesses SET name = ?, owner_name = ?, welcome_message = ?, website = ?, phone = ?, logo_url = ?, accent_color = ?, hero_image_url = ?, description = ?, updated_at = ? WHERE id = ?",
-		name, ownerName, welcomeMessage, website, phone, logoURL, accentColor, heroImageURL, description, now, id,
+		"UPDATE businesses SET name = ?, owner_name = ?, welcome_message = ?, website = ?, phone = ?, logo_url = ?, accent_color = ?, hero_image_url = ?, description = ?, features_json = ?, updated_at = ? WHERE id = ?",
+		name, ownerName, welcomeMessage, website, phone, logoURL, accentColor, heroImageURL, description, featuresJSON, now, id,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to update business: %w", err)
