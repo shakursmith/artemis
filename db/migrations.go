@@ -592,6 +592,13 @@ func RunMigrations(db *sql.DB) error {
 		// description stores a short business tagline or description (max 200 chars).
 		// Added in Ticket ISE-015 so businesses can display a description below their name.
 		`ALTER TABLE businesses ADD COLUMN description TEXT`,
+
+		// featured_item_id points at the product-catalog item the owner is
+		// currently promoting (e.g. a seasonal drink). It fills the
+		// [featured menu item] placeholder in the welcome message on the
+		// customer Home tab. Nullable: no featured item by default.
+		// ON DELETE SET NULL so deleting the item just clears the feature.
+		`ALTER TABLE businesses ADD COLUMN featured_item_id TEXT REFERENCES items(id) ON DELETE SET NULL`,
 	}
 	for _, alter := range alterMigrations {
 		_, err := db.Exec(alter)

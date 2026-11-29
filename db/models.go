@@ -65,6 +65,7 @@ type Business struct {
 	Description    *string   `json:"description,omitempty"`    // Short business description or tagline (max 200 chars)
 	FeaturesJSON   *string   `json:"featuresJson,omitempty"`   // JSON object of feature flags (ISE-003)
 	ExtrasJSON     *string   `json:"extrasJson,omitempty"`     // JSON array of extra capabilities (ISE-003)
+	FeaturedItemID *string   `json:"featuredItemId,omitempty"` // product-catalog item promoted in the welcome message
 	CreatedAt      time.Time `json:"createdAt"`
 	UpdatedAt      time.Time `json:"updatedAt"`
 }
@@ -294,6 +295,29 @@ type ShopConfig struct {
 	Extras         []ShopConfigExtra         `json:"extras"`
 	ReviewSummary  *ShopConfigReviewSummary  `json:"reviewSummary"`
 	LoyaltySummary *ShopConfigLoyaltySummary `json:"loyaltySummary"`
+
+	// WelcomeMessage is the owner's greeting for arriving customers. It may
+	// contain placeholders ([name], [featured menu item]) that the client
+	// fills in, since only the client knows who is viewing.
+	WelcomeMessage *string `json:"welcomeMessage"`
+
+	// FeaturedItem is the item the owner is promoting, or null if none is
+	// set (or the item was deleted).
+	FeaturedItem *FeaturedItem `json:"featuredItem"`
+}
+
+// FeaturedItem is a compact view of a product-catalog item, used for the
+// business's featured item and for the list of items an owner can pick from.
+// MenuName/CategoryName let the picker group or label items.
+type FeaturedItem struct {
+	ID              string  `json:"id"`
+	Name            string  `json:"name"`
+	Description     *string `json:"description"`
+	PriceMinorUnits int     `json:"priceMinorUnits"`
+	CurrencyCode    string  `json:"currencyCode"`
+	IsSoldOut       bool    `json:"isSoldOut"`
+	MenuName        string  `json:"menuName"`
+	CategoryName    string  `json:"categoryName"`
 }
 
 // =============================================================================

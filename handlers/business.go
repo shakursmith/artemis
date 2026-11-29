@@ -45,6 +45,7 @@ type businessDetailResponse struct {
 	AccentColor    *string       `json:"accentColor,omitempty"`
 	HeroImageURL   *string       `json:"heroImageUrl,omitempty"`
 	FeaturesJSON   *string       `json:"featuresJson,omitempty"` // JSON object of feature flags (e.g. {"menuEnabled":true,...})
+	FeaturedItemID *string       `json:"featuredItemId,omitempty"` // item promoted in the welcome message
 	Locations      []db.Location `json:"locations"`
 	CreatedAt      string        `json:"createdAt"`
 	UpdatedAt      string        `json:"updatedAt"`
@@ -164,6 +165,7 @@ func (h *BusinessHandler) HandleGetBusiness(w http.ResponseWriter, r *http.Reque
 		AccentColor:    business.AccentColor,
 		HeroImageURL:   business.HeroImageURL,
 		FeaturesJSON:   business.FeaturesJSON,
+		FeaturedItemID: business.FeaturedItemID,
 		Locations:      locations,
 		CreatedAt:      business.CreatedAt.Format("2006-01-02T15:04:05Z"),
 		UpdatedAt:      business.UpdatedAt.Format("2006-01-02T15:04:05Z"),
@@ -257,4 +259,129 @@ func (h *BusinessHandler) HandleDeleteBusiness(w http.ResponseWriter, r *http.Re
 
 	log.Printf("🏢 Deleted business: %s", id)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// =============================================================================
+// Featured Item
+// =============================================================================
+
+// featuredItemResponse is returned by both featured-item endpoints.
+// Candidates is every item on the business's menus, so the owner's picker
+// can be built from a single call.
+type featuredItemResponse struct {
+	FeaturedItemID *string           `json:"featuredItemId"`
+	FeaturedItem   *db.FeaturedItem  `json:"featuredItem"`
+	Candidates     []db.FeaturedItem `json:"candidates"`
+}
+
+// setFeaturedItemRequest is the JSON body for PUT /api/business/{id}/featured-item.
+// itemId null (or "") clears the featured item.
+type setFeaturedItemRequest struct {
+	ItemID *string `json:"itemId"`
+}
+
+// writeFeaturedItemResponse loads the business's current featured item and
+// candidate list and writes them as JSON.
+func (h *BusinessHandler) writeFeaturedItemResponse(w http.ResponseWriter, businessID string) {
+	business, err := db.GetBusiness(h.DB, businessID)
+	if err != nil {
+		if isNotFound(err) {
+			writeError(w, http.StatusNotFound, "Business not found")
+			return
+		}
+		log.Printf("❌ Featured item: failed to load business %s: %v", businessID, err)
+		writeError(w, http.StatusInternalServerError, "Failed to get featured item")
+		return
+	}
+
+	candidates, err := db.ListBusinessItems(h.DB, businessID)
+	if err != nil {
+		log.Printf("❌ Featured item: failed to list items for %s: %v", businessID, err)
+		writeError(w, http.StatusInternalServerError, "Failed to get featured item")
+		return
+	}
+
+	// Report the ID only if it still resolves, so a deleted item reads as
+	// "no featured item" rather than a dangling ID.
+	featured := db.GetFeaturedItem(h.DB, business)
+	var featuredID *string
+	if featured != nil {
+		featuredID = &featured.ID
+	}
+
+	writeJSON(w, http.StatusOK, featuredItemResponse{
+		FeaturedItemID: featuredID,
+		FeaturedItem:   featured,
+		Candidates:     candidates,
+	})
+}
+
+// HandleGetFeaturedItem returns the featured item and the items to pick from.
+// GET /api/business/{id}/featured-item
+// Response (200): {"featuredItemId": "...", "featuredItem": {...}, "candidates": [...]}
+func (h *BusinessHandler) HandleGetFeaturedItem(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "Business ID is required")
+		return
+	}
+	h.writeFeaturedItemResponse(w, id)
+}
+
+// HandleSetFeaturedItem sets or clears the business's featured item.
+// PUT /api/business/{id}/featured-item
+// Request body: {"itemId": "item-uuid"} or {"itemId": null} to clear.
+// Response (200): same shape as GET.
+// Errors: 400 if the item isn't on this business's menus, 404 if the business doesn't exist.
+func (h *BusinessHandler) HandleSetFeaturedItem(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "Business ID is required")
+		return
+	}
+
+	var req setFeaturedItemRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
+	// Treat "" the same as null: clear the feature.
+	if req.ItemID != nil && *req.ItemID == "" {
+		req.ItemID = nil
+	}
+
+	// Only items on this business's own menus can be featured.
+	if req.ItemID != nil {
+		if _, err := db.GetBusinessItem(h.DB, id, *req.ItemID); err != nil {
+			if isNotFound(err) {
+				writeError(w, http.StatusBadRequest, "Item is not on this business's menu")
+				return
+			}
+			log.Printf("❌ Featured item: lookup failed: %v", err)
+			writeError(w, http.StatusInternalServerError, "Failed to set featured item")
+			return
+		}
+	}
+
+	if err := db.SetBusinessFeaturedItem(h.DB, id, req.ItemID); err != nil {
+		if isNotFound(err) {
+			writeError(w, http.StatusNotFound, "Business not found")
+			return
+		}
+		log.Printf("❌ Featured item: update failed: %v", err)
+		writeError(w, http.StatusInternalServerError, "Failed to set featured item")
+		return
+	}
+
+	log.Printf("⭐ Featured item for business %s set to %v", id, derefOr(req.ItemID, "none"))
+	h.writeFeaturedItemResponse(w, id)
+}
+
+// derefOr returns *s, or fallback when s is nil. Used for log lines.
+func derefOr(s *string, fallback string) string {
+	if s == nil {
+		return fallback
+	}
+	return *s
 }

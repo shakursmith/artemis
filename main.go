@@ -130,6 +130,8 @@ func main() {
 	mux.HandleFunc("GET "+cfg.APIBasePath+"/business/{id}", businessHandler.HandleGetBusiness)
 	mux.HandleFunc("PUT "+cfg.APIBasePath+"/business/{id}", businessHandler.HandleUpdateBusiness)
 	mux.HandleFunc("DELETE "+cfg.APIBasePath+"/business/{id}", businessHandler.HandleDeleteBusiness)
+	mux.HandleFunc("GET "+cfg.APIBasePath+"/business/{id}/featured-item", businessHandler.HandleGetFeaturedItem)
+	mux.HandleFunc("PUT "+cfg.APIBasePath+"/business/{id}/featured-item", businessHandler.HandleSetFeaturedItem)
 
 	// Location endpoints (shop mode)
 	mux.HandleFunc("POST "+cfg.APIBasePath+"/business/{businessId}/locations", locationHandler.HandleCreateLocation)
@@ -388,6 +390,8 @@ func main() {
 	log.Printf("   - GET    %s/business/{id} - Get business (with locations)", cfg.APIBasePath)
 	log.Printf("   - PUT    %s/business/{id} - Update business", cfg.APIBasePath)
 	log.Printf("   - DELETE %s/business/{id} - Delete business (cascade)", cfg.APIBasePath)
+	log.Printf("   - GET    %s/business/{id}/featured-item - Featured item + candidates", cfg.APIBasePath)
+	log.Printf("   - PUT    %s/business/{id}/featured-item - Set/clear featured item", cfg.APIBasePath)
 	log.Printf("   - POST   %s/business/{id}/locations - Create location", cfg.APIBasePath)
 	log.Printf("   - GET    %s/business/{id}/locations - List locations", cfg.APIBasePath)
 	log.Printf("   - GET    %s/location/{id} - Get location (with rooms)", cfg.APIBasePath)

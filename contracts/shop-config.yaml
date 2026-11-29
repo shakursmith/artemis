@@ -98,6 +98,55 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /business/{id}/featured-item:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      summary: Get the featured item and the items that can be featured
+      description: Owner-facing. Powers Business Settings → Menu Management → Featured Item.
+      responses:
+        '200':
+          description: Current featured item plus candidates
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeaturedItemResponse'
+        '404':
+          description: Business not found
+    put:
+      summary: Set or clear the featured item
+      description: |
+        Separate from PUT /business/{id} on purpose: that endpoint replaces
+        every field, so saving the business info form would otherwise clear
+        the featured item.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                itemId:
+                  type: string
+                  nullable: true
+                  description: Item to feature; null or "" clears it.
+      responses:
+        '200':
+          description: Updated featured item plus candidates
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeaturedItemResponse'
+        '400':
+          description: Item is not on this business's menus
+        '404':
+          description: Business not found
+
 components:
   schemas:
     # =========================================================================
@@ -227,6 +276,75 @@ components:
         # --- Loyalty Summary (from loyalty_programs + loyalty_memberships tables) ---
         loyaltySummary:
           $ref: '#/components/schemas/LoyaltySummary'
+
+        # --- Welcome message + featured item (businesses table) ---
+        welcomeMessage:
+          type: string
+          nullable: true
+          maxLength: 500
+          description: |
+            The owner's greeting for arriving customers, returned with its
+            placeholders intact. The client fills them in, since only it knows
+            who is viewing:
+              - `[name]` → the customer's first name
+              - `[featured menu item]` → `featuredItem.name`
+            Matching is case-insensitive. Unknown `[...]` tokens are left as-is.
+          example: "Thanks for stopping by [name]! Our current favorite is [featured menu item]."
+        featuredItem:
+          $ref: '#/components/schemas/FeaturedItem'
+
+    # =========================================================================
+    # FeaturedItem (businesses.featured_item_id → items)
+    # =========================================================================
+
+    FeaturedItem:
+      type: object
+      nullable: true
+      description: |
+        Compact view of a product-catalog item. Used for the business's
+        featured item (null if none is set or the item was deleted) and for
+        the candidate list in the featured-item endpoints.
+      required: [id, name, priceMinorUnits, currencyCode, isSoldOut, menuName, categoryName]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          example: November Kiss
+        description:
+          type: string
+          nullable: true
+          example: Honey rosemary latte
+        priceMinorUnits:
+          type: integer
+          example: 600
+        currencyCode:
+          type: string
+          example: USD
+        isSoldOut:
+          type: boolean
+        menuName:
+          type: string
+          example: Drinks
+        categoryName:
+          type: string
+          example: Seasonal Drinks
+
+    FeaturedItemResponse:
+      type: object
+      required: [featuredItemId, featuredItem, candidates]
+      properties:
+        featuredItemId:
+          type: string
+          nullable: true
+        featuredItem:
+          $ref: '#/components/schemas/FeaturedItem'
+        candidates:
+          type: array
+          description: Every item on the business's menus, in menu display order.
+          items:
+            $ref: '#/components/schemas/FeaturedItem'
 
     # =========================================================================
     # Address (matches store-info.yaml Address schema)

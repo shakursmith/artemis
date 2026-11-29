@@ -506,8 +506,8 @@ func CreateBusiness(db *sql.DB, name string, ownerName *string) (*Business, erro
 func GetBusiness(db *sql.DB, id string) (*Business, error) {
 	var b Business
 	err := db.QueryRow(
-		"SELECT id, name, owner_name, welcome_message, website, phone, logo_url, accent_color, hero_image_url, description, features_json, extras_json, created_at, updated_at FROM businesses WHERE id = ?", id,
-	).Scan(&b.ID, &b.Name, &b.OwnerName, &b.WelcomeMessage, &b.Website, &b.Phone, &b.LogoURL, &b.AccentColor, &b.HeroImageURL, &b.Description, &b.FeaturesJSON, &b.ExtrasJSON, &b.CreatedAt, &b.UpdatedAt)
+		"SELECT id, name, owner_name, welcome_message, website, phone, logo_url, accent_color, hero_image_url, description, features_json, extras_json, featured_item_id, created_at, updated_at FROM businesses WHERE id = ?", id,
+	).Scan(&b.ID, &b.Name, &b.OwnerName, &b.WelcomeMessage, &b.Website, &b.Phone, &b.LogoURL, &b.AccentColor, &b.HeroImageURL, &b.Description, &b.FeaturesJSON, &b.ExtrasJSON, &b.FeaturedItemID, &b.CreatedAt, &b.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("business not found: %s", id)
 	}
@@ -520,7 +520,7 @@ func GetBusiness(db *sql.DB, id string) (*Business, error) {
 // ListBusinesses returns all businesses in the database.
 // Mainly useful for development and debugging.
 func ListBusinesses(db *sql.DB) ([]Business, error) {
-	rows, err := db.Query("SELECT id, name, owner_name, welcome_message, website, phone, logo_url, accent_color, hero_image_url, description, features_json, extras_json, created_at, updated_at FROM businesses ORDER BY created_at ASC")
+	rows, err := db.Query("SELECT id, name, owner_name, welcome_message, website, phone, logo_url, accent_color, hero_image_url, description, features_json, extras_json, featured_item_id, created_at, updated_at FROM businesses ORDER BY created_at ASC")
 	if err != nil {
 		return nil, fmt.Errorf("failed to list businesses: %w", err)
 	}
@@ -529,7 +529,7 @@ func ListBusinesses(db *sql.DB) ([]Business, error) {
 	var businesses []Business
 	for rows.Next() {
 		var b Business
-		if err := rows.Scan(&b.ID, &b.Name, &b.OwnerName, &b.WelcomeMessage, &b.Website, &b.Phone, &b.LogoURL, &b.AccentColor, &b.HeroImageURL, &b.Description, &b.FeaturesJSON, &b.ExtrasJSON, &b.CreatedAt, &b.UpdatedAt); err != nil {
+		if err := rows.Scan(&b.ID, &b.Name, &b.OwnerName, &b.WelcomeMessage, &b.Website, &b.Phone, &b.LogoURL, &b.AccentColor, &b.HeroImageURL, &b.Description, &b.FeaturesJSON, &b.ExtrasJSON, &b.FeaturedItemID, &b.CreatedAt, &b.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("failed to scan business row: %w", err)
 		}
 		businesses = append(businesses, b)
@@ -556,6 +556,97 @@ func UpdateBusiness(db *sql.DB, id string, name string, ownerName *string, welco
 	}
 
 	return GetBusiness(db, id)
+}
+
+// =============================================================================
+// Featured Item
+// =============================================================================
+
+// featuredItemSelect selects an item joined to its category and menu, scoped
+// to one business. Shared by the featured-item lookups below so the columns
+// always match scanFeaturedItem.
+const featuredItemSelect = `
+	SELECT i.id, i.name, i.description, i.price_minor_units, i.currency_code, i.is_sold_out, m.name, c.name
+	FROM items i
+	JOIN categories c ON c.id = i.category_id
+	JOIN product_menus m ON m.id = c.menu_id
+	WHERE m.business_id = ?`
+
+// scanFeaturedItem reads one row produced by featuredItemSelect.
+func scanFeaturedItem(scanner interface{ Scan(...any) error }) (*FeaturedItem, error) {
+	var f FeaturedItem
+	if err := scanner.Scan(&f.ID, &f.Name, &f.Description, &f.PriceMinorUnits, &f.CurrencyCode, &f.IsSoldOut, &f.MenuName, &f.CategoryName); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+// GetBusinessItem returns one item if it belongs to the business, or an
+// error containing "not found" otherwise. Used to validate featured-item
+// selections so an owner can't feature another business's item.
+func GetBusinessItem(db *sql.DB, businessID, itemID string) (*FeaturedItem, error) {
+	item, err := scanFeaturedItem(db.QueryRow(featuredItemSelect+" AND i.id = ?", businessID, itemID))
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("item not found for business: %s", itemID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get business item: %w", err)
+	}
+	return item, nil
+}
+
+// ListBusinessItems returns every item across all of a business's product
+// menus, ordered the way the menu displays them. This is the list the owner
+// picks a featured item from.
+func ListBusinessItems(db *sql.DB, businessID string) ([]FeaturedItem, error) {
+	rows, err := db.Query(featuredItemSelect+" ORDER BY m.display_order, c.display_order, i.display_order, i.name", businessID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list business items: %w", err)
+	}
+	defer rows.Close()
+
+	items := []FeaturedItem{}
+	for rows.Next() {
+		item, err := scanFeaturedItem(rows)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan business item: %w", err)
+		}
+		items = append(items, *item)
+	}
+	return items, rows.Err()
+}
+
+// GetFeaturedItem returns the business's featured item, or nil if none is
+// set or the item no longer exists (a stale ID is treated as "no feature").
+func GetFeaturedItem(db *sql.DB, business *Business) *FeaturedItem {
+	if business.FeaturedItemID == nil || *business.FeaturedItemID == "" {
+		return nil
+	}
+	item, err := GetBusinessItem(db, business.ID, *business.FeaturedItemID)
+	if err != nil {
+		return nil
+	}
+	return item
+}
+
+// SetBusinessFeaturedItem sets (itemID non-nil) or clears (nil) the
+// featured item. The caller is responsible for validating ownership via
+// GetBusinessItem first. This is a separate update from UpdateBusiness on
+// purpose: UpdateBusiness replaces every field, so routing the featured
+// item through it would clear the selection whenever the business info
+// form is saved.
+func SetBusinessFeaturedItem(db *sql.DB, businessID string, itemID *string) error {
+	result, err := db.Exec(
+		"UPDATE businesses SET featured_item_id = ?, updated_at = ? WHERE id = ?",
+		itemID, time.Now().UTC(), businessID,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to set featured item: %w", err)
+	}
+	if n, _ := result.RowsAffected(); n == 0 {
+		return fmt.Errorf("business not found: %s", businessID)
+	}
+	return nil
 }
 
 // DeleteBusiness removes a business and all associated locations/rooms (via CASCADE).
@@ -1735,6 +1826,8 @@ func GetShopConfig(db *sql.DB, locationID string, customerID *string) (*ShopConf
 		Extras:         extras,
 		ReviewSummary:  reviewSummary,
 		LoyaltySummary: loyaltySummary,
+		WelcomeMessage: business.WelcomeMessage,
+		FeaturedItem:   GetFeaturedItem(db, business),
 	}, nil
 }
 

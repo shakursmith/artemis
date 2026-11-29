@@ -273,6 +273,22 @@ curl -s -X PUT http://localhost:8080/api/room/<ROOM_ID>/beacon \
 curl -s http://localhost:8080/api/profile/<PROFILE_ID> | jq .
 ```
 
+### Welcome Message & Featured Item (shop mode)
+
+The owner's welcome message (`PUT /api/business/{id}`, `welcomeMessage`) can include `[name]` and `[featured menu item]`. `GET /api/shop-config/{locationId}` returns the raw message plus `featuredItem`, and the iOS app fills in the placeholders on the customer Home tab. See `contracts/shop-config.yaml`.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/business/{id}/featured-item` | Current featured item + every item that can be featured |
+| PUT | `/api/business/{id}/featured-item` | Set (`{"itemId":"..."}`) or clear (`{"itemId":null}`) |
+
+```bash
+# Feature an item, then check it shows up in shop-config
+curl -s -X PUT http://localhost:8080/api/business/<BUSINESS_ID>/featured-item \
+  -H 'Content-Type: application/json' -d '{"itemId":"<ITEM_ID>"}' | jq .featuredItem
+curl -s http://localhost:8080/api/shop-config/<LOCATION_ID> | jq '{welcomeMessage, featuredItem}'
+```
+
 ### Integration Endpoints
 
 | Method | Endpoint | Description |
