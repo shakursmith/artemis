@@ -57,6 +57,13 @@ type Config struct {
 	// This saves you from manually re-adding everything through the app after a rebuild.
 	// Default: false
 	SeedDevData           bool
+
+	// Shop Seed Data
+	// When true, automatically populates the database with a realistic coffee shop
+	// (business, location, rooms, product menu, modifiers, loyalty program, test customer)
+	// on startup if not already present. Useful for testing shop mode end-to-end.
+	// Default: false
+	SeedShopData          bool
 }
 
 // Load reads configuration from environment variables
@@ -78,6 +85,7 @@ func Load() (*Config, error) {
 		WyzeBridgeAPIKey:      getEnv("WYZE_BRIDGE_API_KEY", ""),
 		DBPath:                getEnv("DB_PATH", "./pantheon.db"),
 		SeedDevData:           getEnvAsBool("SEED_DEV_DATA", false),
+		SeedShopData:          getEnvAsBool("SEED_SHOP_DATA", false),
 	}
 
 	return cfg, nil

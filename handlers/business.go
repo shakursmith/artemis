@@ -117,6 +117,61 @@ func (h *BusinessHandler) HandleCreateBusiness(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusCreated, business)
 }
 
+// HandleListBusinesses returns all businesses, each enriched with its locations.
+// GET /api/businesses
+// Response (200): array of business objects with locations[]
+func (h *BusinessHandler) HandleListBusinesses(w http.ResponseWriter, r *http.Request) {
+	// Fetch all businesses from the database
+	businesses, err := db.ListBusinesses(h.DB)
+	if err != nil {
+		log.Printf("❌ Business list failed: %v", err)
+		writeError(w, http.StatusInternalServerError, "Failed to list businesses")
+		return
+	}
+
+	// Build enriched responses with locations for each business
+	var results []businessDetailResponse
+	for _, biz := range businesses {
+		// Fetch locations for this business
+		locations, err := db.ListLocationsByBusiness(h.DB, biz.ID)
+		if err != nil {
+			log.Printf("❌ Failed to list locations for business %s: %v", biz.ID, err)
+			writeError(w, http.StatusInternalServerError, "Failed to get business locations")
+			return
+		}
+
+		// Return nil slices as empty arrays in JSON
+		if locations == nil {
+			locations = []db.Location{}
+		}
+
+		results = append(results, businessDetailResponse{
+			ID:             biz.ID,
+			Name:           biz.Name,
+			OwnerName:      biz.OwnerName,
+			Description:    biz.Description,
+			WelcomeMessage: biz.WelcomeMessage,
+			Website:        biz.Website,
+			Phone:          biz.Phone,
+			LogoURL:        biz.LogoURL,
+			AccentColor:    biz.AccentColor,
+			HeroImageURL:   biz.HeroImageURL,
+			FeaturesJSON:   biz.FeaturesJSON,
+			Locations:      locations,
+			CreatedAt:      biz.CreatedAt.Format("2006-01-02T15:04:05Z"),
+			UpdatedAt:      biz.UpdatedAt.Format("2006-01-02T15:04:05Z"),
+		})
+	}
+
+	// Return empty array instead of null when no businesses exist
+	if results == nil {
+		results = []businessDetailResponse{}
+	}
+
+	log.Printf("🏢 Listed %d businesses", len(results))
+	writeJSON(w, http.StatusOK, results)
+}
+
 // HandleGetBusiness returns a single business by ID, enriched with its locations.
 // GET /api/business/{id}
 // Response (200): business with locations[]

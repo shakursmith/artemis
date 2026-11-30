@@ -42,6 +42,15 @@ func main() {
 		}
 	}
 
+	// Seed shop data if enabled — populates a realistic coffee shop with menu,
+	// modifiers, loyalty program, and test customer for testing shop mode.
+	// Set SEED_SHOP_DATA=true in your .env file to enable.
+	if cfg.SeedShopData {
+		if err := db.SeedShopData(database); err != nil {
+			log.Fatalf("Failed to seed shop data: %v", err)
+		}
+	}
+
 	// Initialize Govee API clients for controlling smart lights
 	// Create primary client (required)
 	goveeClients := []*govee.Client{
@@ -126,6 +135,7 @@ func main() {
 	mux.HandleFunc("POST "+cfg.APIBasePath+"/device/{id}/color", deviceControlHandler.HandleSetColor)
 
 	// Business endpoints (shop mode)
+	mux.HandleFunc("GET "+cfg.APIBasePath+"/businesses", businessHandler.HandleListBusinesses)
 	mux.HandleFunc("POST "+cfg.APIBasePath+"/business", businessHandler.HandleCreateBusiness)
 	mux.HandleFunc("GET "+cfg.APIBasePath+"/business/{id}", businessHandler.HandleGetBusiness)
 	mux.HandleFunc("PUT "+cfg.APIBasePath+"/business/{id}", businessHandler.HandleUpdateBusiness)
@@ -386,6 +396,7 @@ func main() {
 	log.Printf("   - POST   %s/device/{id}/brightness - Set device brightness", cfg.APIBasePath)
 	log.Printf("   - POST   %s/device/{id}/color - Set device color", cfg.APIBasePath)
 	log.Printf("  Business & Location Management (Shop Mode):")
+	log.Printf("   - GET    %s/businesses - List all businesses (with locations)", cfg.APIBasePath)
 	log.Printf("   - POST   %s/business - Create business", cfg.APIBasePath)
 	log.Printf("   - GET    %s/business/{id} - Get business (with locations)", cfg.APIBasePath)
 	log.Printf("   - PUT    %s/business/{id} - Update business", cfg.APIBasePath)
