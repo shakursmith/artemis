@@ -109,8 +109,52 @@ info:
 
     ## Order Types
 
-    - **order-ahead**: Customer places order in advance with a requested pickup time
-    - **asap**: Customer is at the business and wants immediate fulfillment
+    - **asap** ("Standard" in checkout): make it as soon as possible. The
+      customer may be in the shop or on the way. The server computes and
+      stores `estimatedReadyAt`.
+    - **order-ahead** ("Schedule ahead" in checkout): pick up at a chosen
+      15-minute slot given in `requestedPickupTime`.
+
+    The enum is unchanged; only the meaning of `asap` widened.
+
+    ## Pickup Validation on Create Order
+
+    `POST /orders` checks the pickup choice against the location's pickup
+    settings and hours. The rules and algorithm live in `contracts/pickup.yaml`;
+    this is the summary.
+
+    **asap**
+    - Rejected with **409**, `code: PICKUP_UNAVAILABLE`, when
+      `GET /cart/{cartId}/pickup-estimate` would say `standardAvailable: false`:
+      `reason` is `paused`, `closed`, or `closing_soon`.
+    - On success, the order stores `estimatedReadyAt`, computed by the same
+      algorithm at the moment the order is created.
+    - `requestedPickupTime` is ignored for asap.
+
+    **order-ahead** — `requestedPickupTime` must be:
+    1. on a 15-minute boundary in the location's timezone (seconds = 0)
+       → reason `not_on_slot_boundary`
+    2. at or after the cart's `earliestScheduledSlot` (this also covers
+       "in the past" and "during a pause") → reason `before_earliest_slot`
+    3. inside opening hours (special hours apply) → reason `outside_opening_hours`
+    4. at most 7 days from now → reason `too_far_ahead`
+
+    Failures return **422**, `code: INVALID_PICKUP_TIME`, with the first failed
+    `reason` and the current `earliestScheduledSlot` so the client can offer it.
+    A missing or non-RFC 3339 `requestedPickupTime` is still **400** (as today).
+
+    Locations with no opening hours configured skip every hours check
+    (never `closed`/`closing_soon`, no `outside_opening_hours`).
+
+    ### Backwards compatibility
+
+    - Request shape is unchanged; no new request fields.
+    - `estimatedReadyAt` is a new, nullable response field (null for
+      order-ahead and for orders created before this change).
+    - Behaviour change: an order-ahead time that is not on a 15-minute slot,
+      or a free-form time outside hours, used to be accepted and is now 422.
+      Clients should pick times from `GET /location/{id}/pickup-slots` (or
+      round to the slot grid) before this ships.
 
     ## Order Lifecycle
 
@@ -212,6 +256,7 @@ info:
     - `location_id` (UUID, foreign key to locations table)
     - `order_type` (enum: order-ahead, asap)
     - `requested_pickup_time` (timestamp, nullable - only for order-ahead)
+    - `estimated_ready_at` (timestamp, nullable - set for asap orders at creation)
     - `status` (enum: pending, confirmed, preparing, ready, completed, cancelled)
     - `subtotal_minor_units` (integer)
     - `tax_minor_units` (integer)
@@ -270,10 +315,43 @@ components:
   schemas:
     Error:
       type: object
+      description: |
+        Standard Artemis error: `{"error": "..."}`. Pickup errors from
+        `POST /orders` add `code`, `reason`, and context fields. Clients that
+        only read `error` keep working.
       properties:
         error:
           type: string
           description: Human-readable error message
+        code:
+          type: string
+          enum: [PICKUP_UNAVAILABLE, INVALID_PICKUP_TIME]
+          description: Machine-readable code. Absent for generic errors.
+        reason:
+          type: string
+          enum:
+            - paused
+            - closed
+            - closing_soon
+            - not_on_slot_boundary
+            - before_earliest_slot
+            - outside_opening_hours
+            - too_far_ahead
+          description: |
+            Why the pickup was rejected. `PICKUP_UNAVAILABLE` uses
+            paused / closed / closing_soon. `INVALID_PICKUP_TIME` uses the rest.
+        pickupPausedUntil:
+          type: string
+          format: date-time
+          nullable: true
+          description: Present when `reason` is `paused`
+        earliestScheduledSlot:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            Present on both pickup errors: the slot the client can offer
+            instead (null if nothing is bookable in the next 7 days).
       required:
         - error
       example:
@@ -554,13 +632,27 @@ components:
         orderType:
           type: string
           enum: [order-ahead, asap]
-          description: Type of order (order-ahead with pickup time, or asap for in-store)
+          description: |
+            `asap` = Standard pickup (as soon as possible).
+            `order-ahead` = Schedule ahead, at `requestedPickupTime`.
           example: "order-ahead"
         requestedPickupTime:
           type: string
           format: date-time
           description: Requested pickup time (only for order-ahead orders)
           example: "2024-11-01T19:30:00Z"
+        estimatedReadyAt:
+          type: string
+          format: date-time
+          nullable: true
+          readOnly: true
+          description: |
+            When an asap order is expected to be ready, computed at order
+            creation with the pickup estimate algorithm (contracts/pickup.yaml)
+            and never recalculated. Null for order-ahead orders (use
+            `requestedPickupTime`) and for orders created before this field
+            existed. The kiosk shows this as the promised time.
+          example: "2026-12-05T20:40:00Z"
         status:
           type: string
           enum: [pending, confirmed, preparing, ready, completed, cancelled]
@@ -798,13 +890,19 @@ components:
         orderType:
           type: string
           enum: [order-ahead, asap]
-          description: Type of order
+          description: |
+            `asap` for Standard pickup, `order-ahead` for Schedule ahead.
+            See "Pickup Validation on Create Order" above.
           example: "order-ahead"
         requestedPickupTime:
           type: string
           format: date-time
-          description: Requested pickup time (required for order-ahead, omit for asap)
-          example: "2024-11-01T19:30:00Z"
+          description: |
+            Required for order-ahead, ignored for asap. RFC 3339. Must be a
+            valid slot: 15-minute boundary in the location's timezone, at or
+            after `earliestScheduledSlot`, inside opening hours, at most 7
+            days out. Get valid values from `GET /location/{id}/pickup-slots`.
+          example: "2026-12-05T21:00:00Z"
         paymentProvider:
           type: string
           description: Payment provider to use (stub for testing)
@@ -1238,6 +1336,10 @@ paths:
         Creates an order from the cart, snapshots line items, calculates totals,
         and processes payment. The cart is cleared after the order is created.
         Returns the created order with line items.
+
+        Pickup is validated before payment is processed (see "Pickup
+        Validation on Create Order"). A 409 or 422 means nothing was charged
+        and the cart is untouched.
       tags:
         - Customer - Orders
       requestBody:
@@ -1246,15 +1348,35 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/CreateOrderRequest'
+            examples:
+              standard:
+                summary: Standard pickup
+                value:
+                  cartId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                  locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+                  orderType: asap
+                  paymentProvider: stub
+              scheduled:
+                summary: Schedule ahead for 13:00 PST
+                value:
+                  cartId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                  locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+                  orderType: order-ahead
+                  requestedPickupTime: "2026-12-05T13:00:00-08:00"
+                  paymentProvider: stub
       responses:
         '201':
-          description: Order created
+          description: |
+            Order created. For asap orders `estimatedReadyAt` is set; for
+            order-ahead it is null.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/OrderWithItems'
         '400':
-          description: Invalid request or payment failed
+          description: |
+            Invalid request or payment failed. Includes a missing or
+            non-RFC 3339 `requestedPickupTime` on an order-ahead order.
           content:
             application/json:
               schema:
@@ -1265,6 +1387,69 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '409':
+          description: |
+            `PICKUP_UNAVAILABLE`: Standard (asap) pickup is not available right
+            now. Offer Schedule ahead starting at `earliestScheduledSlot`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                paused:
+                  value:
+                    error: "Pickup is paused at this location"
+                    code: PICKUP_UNAVAILABLE
+                    reason: paused
+                    pickupPausedUntil: "2026-12-05T21:10:00Z"
+                    earliestScheduledSlot: "2026-12-05T21:15:00Z"
+                closed:
+                  value:
+                    error: "This location is closed"
+                    code: PICKUP_UNAVAILABLE
+                    reason: closed
+                    pickupPausedUntil: null
+                    earliestScheduledSlot: "2026-12-06T15:30:00Z"
+                closingSoon:
+                  value:
+                    error: "Your order wouldn't be ready before closing"
+                    code: PICKUP_UNAVAILABLE
+                    reason: closing_soon
+                    pickupPausedUntil: null
+                    earliestScheduledSlot: "2026-12-06T15:30:00Z"
+        '422':
+          description: |
+            `INVALID_PICKUP_TIME`: the order-ahead `requestedPickupTime` is not
+            a valid slot. `reason` says which rule failed first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                notOnSlot:
+                  value:
+                    error: "Pickup time must be on a 15-minute slot"
+                    code: INVALID_PICKUP_TIME
+                    reason: not_on_slot_boundary
+                    earliestScheduledSlot: "2026-12-05T20:45:00Z"
+                tooEarly:
+                  value:
+                    error: "Pickup time is earlier than the order can be ready"
+                    code: INVALID_PICKUP_TIME
+                    reason: before_earliest_slot
+                    earliestScheduledSlot: "2026-12-05T20:45:00Z"
+                outsideHours:
+                  value:
+                    error: "Pickup time is outside opening hours"
+                    code: INVALID_PICKUP_TIME
+                    reason: outside_opening_hours
+                    earliestScheduledSlot: "2026-12-05T20:45:00Z"
+                tooFar:
+                  value:
+                    error: "Pickup time can be at most 7 days ahead"
+                    code: INVALID_PICKUP_TIME
+                    reason: too_far_ahead
+                    earliestScheduledSlot: "2026-12-05T20:45:00Z"
         '500':
           description: Server error
           content:
