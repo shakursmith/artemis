@@ -1,0 +1,14 @@
+{
+  "id": "d3e4f5a6-b7c8-9012-def3-456789012345",
+  "cartId": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "itemId": "c3d4e5f6-a7b8-9012-cdef-123456789012",
+  "quantity": 1,
+  "modifiers": [],
+  "itemName": "Caesar Salad",
+  "unitPriceMinorUnits": 1295,
+  "currencyCode": "USD",
+  "lineTotalMinorUnits": 1295,
+  "isAvailable": true,
+  "createdAt": "2024-11-01T18:41:10Z",
+  "updatedAt": "2024-11-01T18:41:10Z"
+}
