@@ -2,10 +2,12 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/pantheon/artemis/db"
@@ -295,5 +297,373 @@ func TestClearCart_Success(t *testing.T) {
 
 	if len(cleared.LineItems) != 0 {
 		t.Errorf("expected empty line items after clear, got %d", len(cleared.LineItems))
+	}
+}
+
+// =============================================================================
+// MO-005: Enriched line items + merge-on-add
+// =============================================================================
+
+// cartFixture holds the IDs a merge/enrichment test needs.
+type cartFixture struct {
+	h          *CartHandler
+	db         *sql.DB
+	customerID string
+	businessID string
+	cartID     string
+	itemID     string // "Latte", 450 minor units, USD
+	largeID    string // modifier "Large", +100
+	oatID      string // modifier "Oat Milk", +75
+}
+
+// newCartFixture seeds a business with one item and two modifiers, and creates
+// an empty cart for a customer.
+func newCartFixture(t *testing.T) *cartFixture {
+	t.Helper()
+	h, database := setupTestCartHandler(t)
+
+	customer, err := db.CreateCustomer(database, "Riley")
+	if err != nil {
+		t.Fatalf("create customer: %v", err)
+	}
+	business, _ := db.CreateBusiness(database, "Fixture Coffee", nil)
+	menu, _ := db.CreateProductMenu(database, business.ID, "Drinks", nil, true, 0)
+	category, _ := db.CreateCategory(database, menu.ID, "Espresso", nil, true, 0)
+	item, err := db.CreateItem(database, category.ID, "Latte", nil, 450, "USD", nil, nil, true, false, 0)
+	if err != nil {
+		t.Fatalf("create item: %v", err)
+	}
+
+	// There is no repository helper for modifiers yet, so seed them with raw SQL.
+	groupID := "mg-" + item.ID
+	mustExec(t, database, `INSERT INTO modifier_groups (id, item_id, name, min_selections, max_selections, display_order)
+		VALUES (?, ?, 'Options', 0, 2, 0)`, groupID, item.ID)
+	largeID, oatID := "mod-large-"+item.ID, "mod-oat-"+item.ID
+	mustExec(t, database, `INSERT INTO modifiers (id, modifier_group_id, name, price_adjustment_minor_units, display_order)
+		VALUES (?, ?, 'Large', 100, 0)`, largeID, groupID)
+	mustExec(t, database, `INSERT INTO modifiers (id, modifier_group_id, name, price_adjustment_minor_units, display_order)
+		VALUES (?, ?, 'Oat Milk', 75, 1)`, oatID, groupID)
+
+	f := &cartFixture{h: h, db: database, customerID: customer.ID, businessID: business.ID,
+		itemID: item.ID, largeID: largeID, oatID: oatID}
+
+	req := httptest.NewRequest(http.MethodPost, "/cart", nil)
+	req.SetPathValue("customerId", customer.ID)
+	req.SetPathValue("businessId", business.ID)
+	w := httptest.NewRecorder()
+	h.HandleCreateOrGetCart(w, req)
+	var cart cartWithItemsResponse
+	json.NewDecoder(w.Body).Decode(&cart)
+	f.cartID = cart.ID
+	return f
+}
+
+func mustExec(t *testing.T, database *sql.DB, query string, args ...any) {
+	t.Helper()
+	if _, err := database.Exec(query, args...); err != nil {
+		t.Fatalf("exec %q: %v", query, err)
+	}
+}
+
+// add POSTs a line item with the given modifier IDs and returns status + decoded body.
+func (f *cartFixture) add(t *testing.T, itemID string, qty int, modIDs ...string) (int, cartLineItemResp) {
+	t.Helper()
+	mods := make([]map[string]string, 0, len(modIDs))
+	for _, id := range modIDs {
+		mods = append(mods, map[string]string{"modifierId": id})
+	}
+	body, _ := json.Marshal(map[string]any{"itemId": itemID, "quantity": qty, "modifiers": mods})
+	req := httptest.NewRequest(http.MethodPost, "/api/cart/"+f.cartID+"/line-items", bytes.NewReader(body))
+	req.SetPathValue("cartId", f.cartID)
+	w := httptest.NewRecorder()
+	f.h.HandleAddLineItem(w, req)
+	var li cartLineItemResp
+	json.NewDecoder(w.Body).Decode(&li)
+	return w.Code, li
+}
+
+// get fetches the cart via GET /api/customer/{id}/business/{id}/cart.
+func (f *cartFixture) get(t *testing.T) cartWithItemsResponse {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/cart", nil)
+	req.SetPathValue("customerId", f.customerID)
+	req.SetPathValue("businessId", f.businessID)
+	w := httptest.NewRecorder()
+	f.h.HandleGetCart(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET cart: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var cart cartWithItemsResponse
+	json.NewDecoder(w.Body).Decode(&cart)
+	return cart
+}
+
+func TestGetCart_EnrichedLineItemsAndTotals(t *testing.T) {
+	f := newCartFixture(t)
+
+	// Line 1: 2 x Latte + Large → (450 + 100) * 2 = 1100
+	// Line 2: 1 x Latte (plain)  → 450
+	f.add(t, f.itemID, 2, f.largeID)
+	f.add(t, f.itemID, 1)
+
+	cart := f.get(t)
+	if len(cart.LineItems) != 2 {
+		t.Fatalf("expected 2 lines, got %d", len(cart.LineItems))
+	}
+
+	large := cart.LineItems[0]
+	if large.ItemName != "Latte" || large.UnitPriceMinorUnits != 450 || large.CurrencyCode != "USD" {
+		t.Errorf("unexpected item enrichment: %+v", large)
+	}
+	if !large.IsAvailable {
+		t.Errorf("expected line to be available")
+	}
+	if len(large.Modifiers) != 1 || large.Modifiers[0].Name != "Large" || large.Modifiers[0].PriceDeltaMinorUnits != 100 {
+		t.Errorf("unexpected modifier enrichment: %+v", large.Modifiers)
+	}
+	if large.LineTotalMinorUnits != 1100 {
+		t.Errorf("expected line total 1100, got %d", large.LineTotalMinorUnits)
+	}
+	if cart.LineItems[1].LineTotalMinorUnits != 450 {
+		t.Errorf("expected plain line total 450, got %d", cart.LineItems[1].LineTotalMinorUnits)
+	}
+
+	if cart.SubtotalMinorUnits != 1550 {
+		t.Errorf("expected subtotal 1550, got %d", cart.SubtotalMinorUnits)
+	}
+	if cart.ItemCount != 3 {
+		t.Errorf("expected itemCount 3, got %d", cart.ItemCount)
+	}
+	if cart.CurrencyCode != "USD" {
+		t.Errorf("expected cart currency USD, got %s", cart.CurrencyCode)
+	}
+}
+
+func TestGetCart_EmptyCartTotals(t *testing.T) {
+	f := newCartFixture(t)
+	cart := f.get(t)
+	if cart.SubtotalMinorUnits != 0 || cart.ItemCount != 0 || cart.CurrencyCode != "USD" {
+		t.Errorf("unexpected empty-cart totals: subtotal=%d count=%d currency=%s",
+			cart.SubtotalMinorUnits, cart.ItemCount, cart.CurrencyCode)
+	}
+}
+
+func TestAddLineItem_ResponseIsEnriched(t *testing.T) {
+	f := newCartFixture(t)
+	code, li := f.add(t, f.itemID, 3, f.oatID)
+	if code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", code)
+	}
+	// (450 + 75) * 3 = 1575
+	if li.ItemName != "Latte" || li.LineTotalMinorUnits != 1575 || !li.IsAvailable {
+		t.Errorf("add response not enriched: %+v", li)
+	}
+	if len(li.Modifiers) != 1 || li.Modifiers[0].Name != "Oat Milk" {
+		t.Errorf("add response modifiers not enriched: %+v", li.Modifiers)
+	}
+}
+
+func TestAddLineItem_SameItemTwiceMerges(t *testing.T) {
+	f := newCartFixture(t)
+
+	code1, first := f.add(t, f.itemID, 1)
+	if code1 != http.StatusCreated {
+		t.Fatalf("first add: expected 201, got %d", code1)
+	}
+	code2, second := f.add(t, f.itemID, 1)
+	if code2 != http.StatusOK {
+		t.Fatalf("second add: expected 200 (merged), got %d", code2)
+	}
+	if second.ID != first.ID {
+		t.Errorf("merge should keep line id %s, got %s", first.ID, second.ID)
+	}
+	if second.CreatedAt != first.CreatedAt {
+		t.Errorf("merge should keep createdAt %s, got %s", first.CreatedAt, second.CreatedAt)
+	}
+	if second.Quantity != 2 || second.LineTotalMinorUnits != 900 {
+		t.Errorf("expected qty 2 / total 900, got qty %d / total %d", second.Quantity, second.LineTotalMinorUnits)
+	}
+
+	cart := f.get(t)
+	if len(cart.LineItems) != 1 || cart.LineItems[0].Quantity != 2 {
+		t.Errorf("expected a single line with qty 2, got %+v", cart.LineItems)
+	}
+}
+
+func TestAddLineItem_DifferentModifiersMakeSeparateLines(t *testing.T) {
+	f := newCartFixture(t)
+
+	f.add(t, f.itemID, 1)            // plain
+	f.add(t, f.itemID, 1, f.largeID) // Large
+	code, _ := f.add(t, f.itemID, 1, f.oatID)
+	if code != http.StatusCreated {
+		t.Fatalf("different modifier set should create a new line (201), got %d", code)
+	}
+
+	if n := len(f.get(t).LineItems); n != 3 {
+		t.Errorf("expected 3 separate lines, got %d", n)
+	}
+}
+
+func TestAddLineItem_ModifierOrderDoesNotMatter(t *testing.T) {
+	f := newCartFixture(t)
+
+	_, first := f.add(t, f.itemID, 1, f.largeID, f.oatID)
+	code, second := f.add(t, f.itemID, 2, f.oatID, f.largeID)
+	if code != http.StatusOK {
+		t.Fatalf("reordered modifiers should merge (200), got %d", code)
+	}
+	if second.ID != first.ID || second.Quantity != 3 {
+		t.Errorf("expected merge into %s with qty 3, got %s qty %d", first.ID, second.ID, second.Quantity)
+	}
+
+	// Duplicate IDs count once, so [Large, Oat, Large] is the same set too.
+	code, third := f.add(t, f.itemID, 1, f.largeID, f.oatID, f.largeID)
+	if code != http.StatusOK || third.Quantity != 4 {
+		t.Errorf("duplicate modifier IDs should still merge; got %d qty %d", code, third.Quantity)
+	}
+	if len(third.Modifiers) != 2 {
+		t.Errorf("expected 2 stored modifiers, got %d", len(third.Modifiers))
+	}
+}
+
+func TestAddLineItem_SubsetModifiersDoNotMerge(t *testing.T) {
+	f := newCartFixture(t)
+	f.add(t, f.itemID, 1, f.largeID, f.oatID)
+	code, _ := f.add(t, f.itemID, 1, f.largeID)
+	if code != http.StatusCreated {
+		t.Errorf("a subset of modifiers is a different set; expected 201, got %d", code)
+	}
+}
+
+func TestAddLineItem_CartNotFound(t *testing.T) {
+	f := newCartFixture(t)
+	f.cartID = "does-not-exist"
+	code, _ := f.add(t, f.itemID, 1)
+	if code != http.StatusNotFound {
+		t.Errorf("expected 404, got %d", code)
+	}
+}
+
+func TestUpdateLineItem_ResponseIsEnriched(t *testing.T) {
+	f := newCartFixture(t)
+	_, li := f.add(t, f.itemID, 1)
+
+	body := `{"quantity": 2, "modifiers": [{"modifierId": "` + f.largeID + `"}]}`
+	req := httptest.NewRequest(http.MethodPut, "/x", bytes.NewBufferString(body))
+	req.SetPathValue("cartId", f.cartID)
+	req.SetPathValue("lineItemId", li.ID)
+	w := httptest.NewRecorder()
+	f.h.HandleUpdateLineItem(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var updated cartLineItemResp
+	json.NewDecoder(w.Body).Decode(&updated)
+	// (450 + 100) * 2 = 1100
+	if updated.ItemName != "Latte" || updated.LineTotalMinorUnits != 1100 || updated.Modifiers[0].Name != "Large" {
+		t.Errorf("update response not enriched: %+v", updated)
+	}
+}
+
+func TestGetCart_DeletedCatalogItemIsUnavailable(t *testing.T) {
+	f := newCartFixture(t)
+	f.add(t, f.itemID, 2, f.largeID)
+
+	// A second, still-existing item so we can check the subtotal excludes the
+	// deleted line but itemCount still counts it.
+	var categoryID string
+	f.db.QueryRow(`SELECT category_id FROM items WHERE id = ?`, f.itemID).Scan(&categoryID)
+	muffin, _ := db.CreateItem(f.db, categoryID, "Muffin", nil, 300, "USD", nil, nil, true, false, 1)
+	f.add(t, muffin.ID, 1)
+
+	// cart_line_items.item_id has ON DELETE CASCADE, so a normal delete would
+	// remove the cart line too. To simulate a catalog row that vanished out from
+	// under a cart (e.g. legacy data or a future schema without the FK), delete
+	// the item on a dedicated connection with foreign keys switched off.
+	ctx := context.Background()
+	conn, err := f.db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("conn: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+		t.Fatalf("pragma off: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM items WHERE id = ?`, f.itemID); err != nil {
+		t.Fatalf("delete item: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM modifiers WHERE id = ?`, f.largeID); err != nil {
+		t.Fatalf("delete modifier: %v", err)
+	}
+	// Restore FKs before handing the connection back to the pool.
+	conn.ExecContext(ctx, `PRAGMA foreign_keys=ON`)
+	conn.Close()
+
+	cart := f.get(t) // fails the test on anything other than 200
+
+	if len(cart.LineItems) != 2 {
+		t.Fatalf("deleted-item line should still be returned; got %d lines", len(cart.LineItems))
+	}
+	gone := cart.LineItems[0]
+	if gone.IsAvailable {
+		t.Errorf("expected isAvailable=false for deleted item")
+	}
+	if gone.ItemName != "Unavailable item" || gone.UnitPriceMinorUnits != 0 || gone.LineTotalMinorUnits != 0 {
+		t.Errorf("unexpected deleted-item placeholders: %+v", gone)
+	}
+	if gone.CurrencyCode != "USD" {
+		t.Errorf("deleted-item line should use cart currency, got %q", gone.CurrencyCode)
+	}
+	if len(gone.Modifiers) != 1 || gone.Modifiers[0].Name != "Unavailable option" || gone.Modifiers[0].PriceDeltaMinorUnits != 0 {
+		t.Errorf("unexpected deleted-modifier placeholders: %+v", gone.Modifiers)
+	}
+
+	if cart.SubtotalMinorUnits != 300 {
+		t.Errorf("subtotal should only include the muffin (300), got %d", cart.SubtotalMinorUnits)
+	}
+	if cart.ItemCount != 3 {
+		t.Errorf("itemCount should include unavailable lines (3), got %d", cart.ItemCount)
+	}
+}
+
+func TestGetCart_SoldOutItemKeepsPriceButLeavesSubtotal(t *testing.T) {
+	f := newCartFixture(t)
+	f.add(t, f.itemID, 2)
+	mustExec(t, f.db, `UPDATE items SET is_sold_out = 1 WHERE id = ?`, f.itemID)
+
+	cart := f.get(t)
+	li := cart.LineItems[0]
+	if li.IsAvailable {
+		t.Errorf("sold-out item should be unavailable")
+	}
+	if li.ItemName != "Latte" || li.LineTotalMinorUnits != 900 {
+		t.Errorf("unavailable-but-existing item should keep name and total: %+v", li)
+	}
+	if cart.SubtotalMinorUnits != 0 || cart.ItemCount != 2 {
+		t.Errorf("expected subtotal 0 / itemCount 2, got %d / %d", cart.SubtotalMinorUnits, cart.ItemCount)
+	}
+}
+
+func TestGetCart_UnavailableModifierMakesLineUnavailable(t *testing.T) {
+	f := newCartFixture(t)
+	f.add(t, f.itemID, 1, f.oatID)
+	mustExec(t, f.db, `UPDATE modifiers SET is_available = 0 WHERE id = ?`, f.oatID)
+
+	cart := f.get(t)
+	if cart.LineItems[0].IsAvailable {
+		t.Errorf("line with an unavailable modifier should be unavailable")
+	}
+	if cart.LineItems[0].Modifiers[0].Name != "Oat Milk" {
+		t.Errorf("unavailable (not deleted) modifier should keep its real name")
+	}
+}
+
+func TestNormalizeModifierIDs(t *testing.T) {
+	got := normalizeModifierIDs([]string{"b", "a", "b"})
+	if !slices.Equal(got, []string{"a", "b"}) {
+		t.Errorf("expected [a b], got %v", got)
+	}
+	if got := normalizeModifierIDs(nil); got == nil || len(got) != 0 {
+		t.Errorf("nil should normalize to empty non-nil slice, got %#v", got)
 	}
 }
