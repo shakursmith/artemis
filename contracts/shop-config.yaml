@@ -33,6 +33,8 @@ info:
     - `reviewSummary.averageRating`: Computed average of all review ratings for the business
     - `loyaltySummary.currentStamps`: Reflects the requesting customer's membership if
       `customerId` query param is provided
+    - `pickupSettings.isPaused`: `pickupPausedUntil` is set and in the future
+      (see contracts/pickup.yaml)
 
 servers:
   - url: /api
@@ -292,6 +294,57 @@ components:
           example: "Thanks for stopping by [name]! Our current favorite is [featured menu item]."
         featuredItem:
           $ref: '#/components/schemas/FeaturedItem'
+
+        # --- Pickup controls (locations table, see contracts/pickup.yaml) ---
+        pickupSettings:
+          $ref: '#/components/schemas/PickupSettings'
+
+    # =========================================================================
+    # PickupSettings (matches pickup.yaml PickupSettings)
+    # =========================================================================
+
+    PickupSettings:
+      type: object
+      description: |
+        The location's busy mode and pause state, so the in-shop app has them
+        from the bootstrap call. Same shape as
+        `GET /location/{locationId}/pickup-settings` in contracts/pickup.yaml.
+        Always sent by the server; not listed in `required` so older clients
+        and fixtures without it still decode. Locations that never saved
+        settings return the defaults shown here.
+
+        This is display data (e.g. a "Pickup paused" banner). For the actual
+        ready time, call `GET /cart/{cartId}/pickup-estimate`.
+      required:
+        - locationId
+        - busyModeEnabled
+        - busyBufferMinutes
+        - pickupPausedUntil
+        - isPaused
+      properties:
+        locationId:
+          type: string
+          format: uuid
+          example: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+        busyModeEnabled:
+          type: boolean
+          example: false
+        busyBufferMinutes:
+          type: integer
+          minimum: 0
+          maximum: 60
+          multipleOf: 5
+          example: 10
+        pickupPausedUntil:
+          type: string
+          format: date-time
+          nullable: true
+          description: Null or a past time = not paused
+          example: null
+        isPaused:
+          type: boolean
+          description: Computed server-side; prefer this over comparing to the device clock
+          example: false
 
     # =========================================================================
     # FeaturedItem (businesses.featured_item_id → items)
