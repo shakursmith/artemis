@@ -6,6 +6,34 @@ This directory contains example requests and responses for the cart and checkout
 
 ### cart-with-line-items.json
 Example of a cart with two line items. One item has a modifier (Large) and the other has no modifiers.
+Each line includes the response-only fields `itemName`, `unitPriceMinorUnits`, `currencyCode`,
+`lineTotalMinorUnits`, and `isAvailable`. Each modifier includes `name` and `priceDeltaMinorUnits`.
+The cart includes `subtotalMinorUnits`, `itemCount`, and `currencyCode`. The server reads all of
+these from the catalog every time the cart is fetched, so clients don't need the menu to render it.
+
+### cart-with-unavailable-line-item.json
+The same cart after the menu changed:
+- Caesar Salad was marked sold out. It keeps its real name and price, but `isAvailable` is `false`.
+- A third item was deleted from the catalog. It comes back as `"Unavailable item"` with prices of 0.
+
+Unavailable lines are left out of `subtotalMinorUnits` (only the Iced Coffee counts, so 500) but still
+counted in `itemCount` (4).
+
+## Add-to-Cart (Merge Semantics)
+
+`POST /cart/{cartId}/line-items` merges identical items. Identical means the same `itemId` and the same
+set of modifiers; modifier order doesn't matter.
+
+### add-to-cart-request.json
+Adds 1 × Caesar Salad (Large).
+
+### add-to-cart-merged-response.json
+**200 OK.** The cart already had 2 × Caesar Salad (Large), so the server added the new quantity to that
+line instead of creating a new one. The line keeps its `id` and `createdAt`; `quantity` is now 3.
+
+### add-to-cart-new-line-response.json
+**201 Created.** Caesar Salad added with no modifiers. That is a different modifier set from the existing
+Large line, so the server created a new line.
 
 ## Order Creation Requests
 

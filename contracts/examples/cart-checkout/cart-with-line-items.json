@@ -12,9 +12,16 @@
       "quantity": 2,
       "modifiers": [
         {
-          "modifierId": "e5f6a7b8-c9d0-1234-ef12-345678901234"
+          "modifierId": "e5f6a7b8-c9d0-1234-ef12-345678901234",
+          "name": "Large",
+          "priceDeltaMinorUnits": 200
         }
       ],
+      "itemName": "Caesar Salad",
+      "unitPriceMinorUnits": 1295,
+      "currencyCode": "USD",
+      "lineTotalMinorUnits": 2990,
+      "isAvailable": true,
       "createdAt": "2024-11-01T18:33:00Z",
       "updatedAt": "2024-11-01T18:35:12Z"
     },
@@ -24,8 +31,16 @@
       "itemId": "c4d5e6f7-a8b9-0123-cdef-234567890123",
       "quantity": 1,
       "modifiers": [],
+      "itemName": "Iced Coffee",
+      "unitPriceMinorUnits": 500,
+      "currencyCode": "USD",
+      "lineTotalMinorUnits": 500,
+      "isAvailable": true,
       "createdAt": "2024-11-01T18:34:15Z",
       "updatedAt": "2024-11-01T18:34:15Z"
     }
-  ]
+  ],
+  "subtotalMinorUnits": 3490,
+  "itemCount": 3,
+  "currencyCode": "USD"
 }
