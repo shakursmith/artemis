@@ -15,6 +15,91 @@ info:
     Line items include quantity and selected modifiers. The cart tracks created
     and updated timestamps for staleness detection.
 
+    ## Self-Describing Cart Responses
+
+    Cart responses carry everything a client needs to render the cart. Clients
+    do NOT have to fetch the product menu and match up IDs to show names or
+    prices.
+
+    Every `CartLineItem` in a response includes `itemName`, `unitPriceMinorUnits`,
+    `currencyCode`, `lineTotalMinorUnits`, and `isAvailable`. Every
+    `SelectedModifier` in a response includes `name` and `priceDeltaMinorUnits`.
+    `CartWithItems` adds `subtotalMinorUnits`, `itemCount`, and `currencyCode`.
+
+    **These fields are read at request time, not stored.** The server looks
+    them up in the catalog on every read, so they always show the current menu
+    price. This is the opposite of orders: `OrderLineItem` saves a copy of the
+    name and price when the order is placed. A cart is still being built, so it
+    should show today's price. An order is a record of what was charged, so its
+    price must not change.
+
+    All of these fields are marked `readOnly`. Clients never send them, and the
+    server ignores them if they appear in a request body.
+
+    ### Pricing math
+
+    ```
+    lineTotalMinorUnits = (unitPriceMinorUnits + sum(modifiers[].priceDeltaMinorUnits)) * quantity
+    subtotalMinorUnits  = sum(lineTotalMinorUnits) over lines where isAvailable == true
+    itemCount           = sum(quantity) over ALL lines (available or not)
+    ```
+
+    `itemCount` counts every line, so a cart badge matches the number of rows
+    on screen. `subtotalMinorUnits` leaves out unavailable lines because
+    the customer can't buy them.
+
+    ### Unavailable lines
+
+    `isAvailable` is `false` when any of these happened after the line was
+    added:
+    - the catalog item was deleted
+    - the item's `isAvailable` was set to false (made unavailable or sold out)
+    - a selected modifier was deleted or made unavailable
+
+    The server keeps unavailable lines in the cart, so the client can show
+    them (for example, greyed out) and let the customer remove them. If the
+    catalog item was deleted, there is nothing to look up, so the server sends:
+    - `itemName`: `"Unavailable item"`
+    - `unitPriceMinorUnits`: `0`
+    - `lineTotalMinorUnits`: `0`
+    - `currencyCode`: the cart's currency
+
+    A deleted modifier comes back with `name` set to `"Unavailable option"` and
+    `priceDeltaMinorUnits` set to `0`.
+
+    If the item still exists but is unavailable, its real name and current price
+    are returned. Its `lineTotalMinorUnits` is still calculated, so the UI can
+    show a crossed-out price, but it is not counted in `subtotalMinorUnits`.
+
+    ### Currency
+
+    All lines in a cart share one currency, because a cart belongs to a single
+    business. `CartWithItems.currencyCode` is that business's currency. If the
+    cart is empty, it falls back to `"USD"`.
+
+    ## Adding Items: Merge Semantics
+
+    `POST /cart/{cartId}/line-items` merges identical items instead of adding
+    duplicate rows:
+
+    - If the cart already has a line with the **same `itemId`** and the
+      **same modifier set**, the server adds the requested `quantity` to that
+      line. It returns the updated line with **200 OK**, keeping the same line
+      `id` and `createdAt`. `updatedAt` is bumped.
+    - Otherwise the server creates a new line and returns it with
+      **201 Created**.
+
+    "Same modifier set" means the two lines have the same set of `modifierId`s:
+    - Order doesn't matter: `[A, B]` matches `[B, A]`.
+    - Duplicate IDs count once.
+    - A missing `modifiers` array is the same as an empty one (`[]`).
+    - Different modifiers (for example, Large vs Small, or Large vs no
+      modifiers) always make a separate line.
+
+    Merging only happens on POST. Using
+    `PUT /cart/{cartId}/line-item/{lineItemId}` to change a line's modifiers
+    so they match another line does NOT combine the two lines.
+
     ## Order Model
 
     Orders are created from carts. When an order is placed, the cart's line items
@@ -116,6 +201,9 @@ info:
     - `cart_line_item_id` (UUID, foreign key to cart_line_items table, cascading delete)
     - `modifier_id` (UUID, reference to product catalog modifiers table)
     - Junction table to track selected modifiers for each line item
+    - Note: no name/price columns on any cart table. The enriched response
+      fields (itemName, unitPriceMinorUnits, priceDeltaMinorUnits, etc.) are
+      joined from the catalog tables at read time.
 
     ### orders
     - `id` (UUID, primary key)
@@ -239,6 +327,28 @@ components:
       description: |
         A line item in a cart. References a product item from the product catalog
         and includes quantity and selected modifiers.
+
+        Response-only fields (itemName, unitPriceMinorUnits, currencyCode,
+        lineTotalMinorUnits, isAvailable) are read from the catalog each time
+        the cart is fetched. They are not saved, so they always reflect the
+        current menu. See "Self-Describing Cart Responses" in the API
+        description for how deleted or unavailable items are handled.
+      example:
+        id: "d1e2f3a4-b5c6-7890-def1-234567890123"
+        cartId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        itemId: "c3d4e5f6-a7b8-9012-cdef-123456789012"
+        quantity: 2
+        modifiers:
+          - modifierId: "e5f6a7b8-c9d0-1234-ef12-345678901234"
+            name: "Large"
+            priceDeltaMinorUnits: 200
+        itemName: "Caesar Salad"
+        unitPriceMinorUnits: 1295
+        currencyCode: "USD"
+        lineTotalMinorUnits: 2990
+        isAvailable: true
+        createdAt: "2024-11-01T18:33:00Z"
+        updatedAt: "2024-11-01T18:35:12Z"
       properties:
         id:
           type: string
@@ -265,6 +375,44 @@ components:
           description: Selected modifiers for this item
           items:
             $ref: '#/components/schemas/SelectedModifier'
+        # --- Response-only fields, read from the catalog on every request ---
+        itemName:
+          type: string
+          readOnly: true
+          description: |
+            Current catalog name of the item. "Unavailable item" if the
+            catalog item has been deleted.
+          example: "Caesar Salad"
+        unitPriceMinorUnits:
+          type: integer
+          readOnly: true
+          description: |
+            Current base price of one unit of the item, in minor currency units
+            (cents for USD), without modifiers. 0 if the catalog item has been
+            deleted.
+          example: 1295
+        currencyCode:
+          type: string
+          readOnly: true
+          description: ISO 4217 currency code for this line's prices
+          example: "USD"
+        lineTotalMinorUnits:
+          type: integer
+          readOnly: true
+          description: |
+            (unitPriceMinorUnits + sum of modifiers[].priceDeltaMinorUnits) * quantity.
+            Still calculated for lines that are unavailable but not deleted.
+            0 if the catalog item has been deleted.
+          example: 2990
+        isAvailable:
+          type: boolean
+          readOnly: true
+          description: |
+            false if, since the line was added, the item was deleted, made
+            unavailable, or sold out, or a selected modifier was deleted or
+            made unavailable. Unavailable lines stay in the cart but are not
+            counted in CartWithItems.subtotalMinorUnits.
+          example: true
         createdAt:
           type: string
           format: date-time
@@ -275,11 +423,18 @@ components:
           format: date-time
           description: ISO 8601 timestamp of last update
           example: "2024-11-01T18:35:12Z"
+      # readOnly + required = always present in responses, never expected in
+      # requests (OpenAPI 3.0 semantics).
       required:
         - id
         - cartId
         - itemId
         - quantity
+        - itemName
+        - unitPriceMinorUnits
+        - currencyCode
+        - lineTotalMinorUnits
+        - isAvailable
         - createdAt
         - updatedAt
 
@@ -288,18 +443,49 @@ components:
       description: |
         A modifier selected for a cart line item. References a modifier from
         the product catalog.
+
+        In requests (AddLineItemRequest, UpdateLineItemRequest), clients send
+        only `modifierId`. In responses, the server also includes `name` and
+        `priceDeltaMinorUnits`, read from the catalog at request time.
+      example:
+        modifierId: "e5f6a7b8-c9d0-1234-ef12-345678901234"
+        name: "Large"
+        priceDeltaMinorUnits: 200
       properties:
         modifierId:
           type: string
           format: uuid
           description: Modifier ID from catalog
           example: "e5f6a7b8-c9d0-1234-ef12-345678901234"
+        name:
+          type: string
+          readOnly: true
+          description: |
+            Current catalog name of the modifier (response only).
+            "Unavailable option" if the modifier has been deleted.
+          example: "Large"
+        priceDeltaMinorUnits:
+          type: integer
+          readOnly: true
+          description: |
+            Current price adjustment for this modifier in minor units (response
+            only). Can be negative. Comes from the catalog Modifier's
+            priceAdjustmentMinorUnits. 0 if the modifier has been deleted.
+          example: 200
+      # name and priceDeltaMinorUnits are readOnly, so being listed as required
+      # applies only to responses. Request bodies still need only modifierId.
       required:
         - modifierId
+        - name
+        - priceDeltaMinorUnits
 
     CartWithItems:
       type: object
-      description: Cart with line items nested
+      description: |
+        Cart with line items nested, plus totals calculated by the server so
+        clients don't have to add things up themselves. The totals are
+        calculated from the catalog on every read (see "Pricing math" in the
+        API description).
       allOf:
         - $ref: '#/components/schemas/Cart'
         - type: object
@@ -308,6 +494,32 @@ components:
               type: array
               items:
                 $ref: '#/components/schemas/CartLineItem'
+            subtotalMinorUnits:
+              type: integer
+              readOnly: true
+              description: |
+                Sum of lineTotalMinorUnits over lines where isAvailable is true,
+                in minor currency units. Before tax. 0 for an empty cart.
+              example: 3490
+            itemCount:
+              type: integer
+              readOnly: true
+              minimum: 0
+              description: |
+                Sum of quantity across all line items, including unavailable
+                ones. Use this for a cart badge. 0 for an empty cart.
+              example: 3
+            currencyCode:
+              type: string
+              readOnly: true
+              description: |
+                ISO 4217 currency code of the cart (the business's currency).
+                Falls back to "USD" for an empty cart.
+              example: "USD"
+          required:
+            - subtotalMinorUnits
+            - itemCount
+            - currencyCode
 
     # ===========================================================================
     # Order Models
@@ -527,7 +739,11 @@ components:
 
     AddLineItemRequest:
       type: object
-      description: Request to add a line item to a cart
+      description: |
+        Request to add a line item to a cart. If the cart already has a line
+        with the same itemId and the same modifier set, `quantity` is added to
+        that line instead of creating a new one (see the POST
+        /cart/{cartId}/line-items endpoint).
       properties:
         itemId:
           type: string
@@ -811,8 +1027,28 @@ paths:
     post:
       summary: Add a line item to the cart
       description: |
-        Adds a new line item to the cart. If an identical line item (same item
-        and modifiers) already exists, the quantities are merged.
+        Adds an item to the cart, merging it with an identical line if one
+        already exists.
+
+        **Merge rule:** if the cart already has a line with the same `itemId`
+        AND the same modifier set, the server adds the requested `quantity` to
+        that line:
+        - Order of modifiers doesn't matter: `[A, B]` matches `[B, A]`.
+        - Duplicate IDs count once.
+        - A missing `modifiers` array is the same as `[]`.
+
+        **Status codes:**
+        - **200 OK**: merged into an existing line. The body is that line, with
+          its original `id` and `createdAt`, the combined `quantity`, and a new
+          `updatedAt`.
+        - **201 Created**: no matching line was found (different item, or same
+          item with a different modifier set), so a new line was created. The
+          body is the new line.
+
+        Either way the body is a fully filled-in `CartLineItem` (itemName,
+        prices, isAvailable, and modifier names and price deltas). Clients can
+        tell whether to update an existing row or add a new one by checking
+        the status code or by matching the returned `id`.
       tags:
         - Customer - Cart
       parameters:
@@ -829,13 +1065,55 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/AddLineItemRequest'
+            example:
+              itemId: "c3d4e5f6-a7b8-9012-cdef-123456789012"
+              quantity: 1
+              modifiers:
+                - modifierId: "e5f6a7b8-c9d0-1234-ef12-345678901234"
       responses:
-        '201':
-          description: Line item added
+        '200':
+          description: |
+            Merged into an existing line with the same itemId and modifier set.
+            The returned quantity is the new combined total.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/CartLineItem'
+              example:
+                id: "d1e2f3a4-b5c6-7890-def1-234567890123"
+                cartId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                itemId: "c3d4e5f6-a7b8-9012-cdef-123456789012"
+                quantity: 3
+                modifiers:
+                  - modifierId: "e5f6a7b8-c9d0-1234-ef12-345678901234"
+                    name: "Large"
+                    priceDeltaMinorUnits: 200
+                itemName: "Caesar Salad"
+                unitPriceMinorUnits: 1295
+                currencyCode: "USD"
+                lineTotalMinorUnits: 4485
+                isAvailable: true
+                createdAt: "2024-11-01T18:33:00Z"
+                updatedAt: "2024-11-01T18:40:02Z"
+        '201':
+          description: New line item created (no matching line existed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CartLineItem'
+              example:
+                id: "d3e4f5a6-b7c8-9012-def3-456789012345"
+                cartId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                itemId: "c3d4e5f6-a7b8-9012-cdef-123456789012"
+                quantity: 1
+                modifiers: []
+                itemName: "Caesar Salad"
+                unitPriceMinorUnits: 1295
+                currencyCode: "USD"
+                lineTotalMinorUnits: 1295
+                isAvailable: true
+                createdAt: "2024-11-01T18:41:10Z"
+                updatedAt: "2024-11-01T18:41:10Z"
         '400':
           description: Invalid request
           content:
@@ -858,7 +1136,12 @@ paths:
   /cart/{cartId}/line-item/{lineItemId}:
     put:
       summary: Update a cart line item
-      description: Updates the quantity or modifiers of a line item
+      description: |
+        Updates the quantity or modifiers of a line item. `quantity` replaces
+        the old value (it is not added to it). Changing the modifiers so they
+        match another line does NOT combine the two lines; merging only happens
+        on POST /cart/{cartId}/line-items. Returns the fully filled-in
+        CartLineItem.
       tags:
         - Customer - Cart
       parameters:
