@@ -16,7 +16,26 @@ info:
 
     **Computed fields:**
     - `isOpenNow` computed in the location's timezone using location's opening hours and special hours overrides
-  version: 1.0.0
+
+    **Tax settings (MO-017):**
+    Each location stores its own sales tax rates, used by the `manual`
+    TaxProvider when pricing a checkout quote (see "Checkout Price Quote" in
+    contracts/cart-checkout.yaml). Orders are always picked up at the store,
+    so tax is based on the store's address and one combined rate (state +
+    county + city + district, from the business's sales tax permit) per
+    location is accurate for most cafés. Tax settings have their own endpoint
+    (`/location/{locationId}/tax-settings`) rather than living on
+    LocationDetail, so changing hours can't accidentally change tax.
+
+    - `taxRatePercent` applies to items with `taxCategory: prepared_food`.
+    - `groceryTaxRatePercent` applies to `taxCategory: grocery` (default 0).
+    - `non_taxable` items are never taxed.
+    - Rates are percentages with up to 3 decimals (e.g. 9.5, 10.25, 8.875),
+      stored as integer milli-percent (9.5% → 9500) to avoid floating point.
+    - A location with no rate set (`taxRatePercent: null`) can't be quoted:
+      POST /cart/{cartId}/quote returns 502 TAX_UNAVAILABLE. Existing locations
+      are backfilled with 9.0 (the old hardcoded rate) at rollout.
+  version: 1.1.0
 
 servers:
   - url: http://localhost:8080/api
@@ -200,6 +219,151 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '401':
+          description: Unauthorized (auth not yet implemented, reserved for future)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Location not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /location/{locationId}/tax-settings:
+    get:
+      summary: Get location tax settings
+      description: |
+        Returns the sales tax rates used for this location's checkout quotes,
+        and which tax provider is active. Admin endpoint (owner/kiosk setup).
+      operationId: getLocationTaxSettings
+      tags:
+        - Location
+        - Admin
+      parameters:
+        - name: locationId
+          in: path
+          required: true
+          description: UUID of the location
+          schema:
+            type: string
+            format: uuid
+          example: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+        - $ref: '#/components/parameters/AuthorizationHeader'
+      responses:
+        '200':
+          description: Tax settings retrieved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocationTaxSettings'
+              examples:
+                configured:
+                  summary: Café at 9.5%, groceries untaxed
+                  value:
+                    locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+                    taxRatePercent: 9.5
+                    groceryTaxRatePercent: 0
+                    taxIncludedInPrices: false
+                    taxProvider: "manual"
+                    updatedAt: "2026-12-05T17:40:00Z"
+                notConfigured:
+                  summary: New location, no rate set yet (quotes will fail with TAX_UNAVAILABLE)
+                  value:
+                    locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+                    taxRatePercent: null
+                    groceryTaxRatePercent: 0
+                    taxIncludedInPrices: false
+                    taxProvider: "manual"
+                    updatedAt: null
+        '404':
+          description: Location not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+    put:
+      summary: Update location tax settings
+      description: |
+        Replaces the location's tax settings. Takes effect for quotes made
+        after the update; unexpired quotes keep the tax they were given.
+        Admin endpoint.
+
+        **Validation (400):**
+        - `taxRatePercent` is required, 0–20 inclusive, at most 3 decimals.
+        - `groceryTaxRatePercent` is optional (default 0), 0–20, at most 3 decimals.
+        - `taxIncludedInPrices` is optional (default false). Inclusive pricing
+          is reserved for markets where menu prices already include tax and is
+          **not built yet**, so `true` is rejected with 400 until it is.
+      operationId: updateLocationTaxSettings
+      tags:
+        - Location
+        - Admin
+      parameters:
+        - name: locationId
+          in: path
+          required: true
+          description: UUID of the location
+          schema:
+            type: string
+            format: uuid
+          example: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+        - $ref: '#/components/parameters/AuthorizationHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LocationTaxSettingsUpdateRequest'
+            example:
+              taxRatePercent: 9.5
+              groceryTaxRatePercent: 0
+              taxIncludedInPrices: false
+      responses:
+        '200':
+          description: Tax settings updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocationTaxSettings'
+              example:
+                locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+                taxRatePercent: 9.5
+                groceryTaxRatePercent: 0
+                taxIncludedInPrices: false
+                taxProvider: "manual"
+                updatedAt: "2026-12-05T17:40:00Z"
+        '400':
+          description: Validation failure (rate out of range, more than 3 decimals, or taxIncludedInPrices true)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                outOfRange:
+                  value:
+                    error: "taxRatePercent must be between 0 and 20"
+                tooPrecise:
+                  value:
+                    error: "taxRatePercent may have at most 3 decimal places"
+                inclusiveNotSupported:
+                  value:
+                    error: "taxIncludedInPrices is not supported yet"
         '401':
           description: Unauthorized (auth not yet implemented, reserved for future)
           content:
@@ -563,6 +727,90 @@ components:
           $ref: '#/components/schemas/DayHours'
           description: Hours for this special day (null means closed all day)
 
+    # Tax settings schemas (MO-017)
+    LocationTaxSettings:
+      type: object
+      description: Sales tax settings for one location, used by the manual TaxProvider
+      required:
+        - locationId
+        - taxRatePercent
+        - groceryTaxRatePercent
+        - taxIncludedInPrices
+        - taxProvider
+      properties:
+        locationId:
+          type: string
+          format: uuid
+          example: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+        taxRatePercent:
+          type: number
+          nullable: true
+          minimum: 0
+          maximum: 20
+          multipleOf: 0.001
+          description: |
+            Combined sales tax rate (state + county + city + district) applied
+            to `prepared_food` items. null = not configured yet; quotes for this
+            location return 502 TAX_UNAVAILABLE until it is set.
+          example: 9.5
+        groceryTaxRatePercent:
+          type: number
+          minimum: 0
+          maximum: 20
+          multipleOf: 0.001
+          default: 0
+          description: Rate applied to `grocery` items (e.g. bagged beans, packaged snacks)
+          example: 0
+        taxIncludedInPrices:
+          type: boolean
+          default: false
+          description: |
+            Reserved for markets where menu prices already include tax. Not
+            built yet; always false.
+          example: false
+        taxProvider:
+          type: string
+          enum: [manual, stripe]
+          readOnly: true
+          description: |
+            The TaxProvider the server is configured to use (server config, not
+            editable here). When `stripe`, the rates above are ignored for
+            quotes and Stripe Tax calculates from the location's address.
+          example: "manual"
+        updatedAt:
+          type: string
+          format: date-time
+          nullable: true
+          readOnly: true
+          description: When the tax settings were last changed (null if never set)
+          example: "2026-12-05T17:40:00Z"
+
+    LocationTaxSettingsUpdateRequest:
+      type: object
+      required:
+        - taxRatePercent
+      properties:
+        taxRatePercent:
+          type: number
+          minimum: 0
+          maximum: 20
+          multipleOf: 0.001
+          description: Combined rate for prepared food, 0–20, up to 3 decimals
+          example: 9.5
+        groceryTaxRatePercent:
+          type: number
+          minimum: 0
+          maximum: 20
+          multipleOf: 0.001
+          default: 0
+          description: Rate for grocery items, 0–20, up to 3 decimals. Omitted = 0.
+          example: 0
+        taxIncludedInPrices:
+          type: boolean
+          default: false
+          description: Must be false (or omitted) until inclusive pricing is built
+          example: false
+
     # Error schema
     Error:
       type: object
@@ -598,6 +846,12 @@ components:
 #   - timezone TEXT (nullable, IANA timezone identifier)
 #   - opening_hours TEXT (nullable, JSON blob following OpeningHours schema)
 #   - special_hours TEXT (nullable, JSON array following SpecialHours schema)
+#
+# locations table (MO-017 tax settings):
+#   - tax_rate_milli_percent INTEGER (nullable; 9.5% = 9500; 0–20000). Backfill existing rows with 9000.
+#   - grocery_tax_rate_milli_percent INTEGER NOT NULL DEFAULT 0 (0–20000)
+#   - tax_included_in_prices BOOLEAN NOT NULL DEFAULT false
+#   - tax_settings_updated_at TIMESTAMP (nullable)
 #
 # The existing locations.address column will be deprecated in favor of the structured fields.
 # The existing locations.metadata column can continue to store additional unstructured data.
