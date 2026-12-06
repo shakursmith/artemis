@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pantheon/artemis/db"
+	"github.com/pantheon/artemis/tax"
 )
 
 // ProductCatalogHandler holds the database connection and provides HTTP handlers
@@ -72,6 +73,8 @@ type createItemRequest struct {
 	DisplayOrder    int      `json:"displayOrder"`
 	// PrepTimeMinutes is optional (1-240); omitted → defaultItemPrepMinutes.
 	PrepTimeMinutes *int `json:"prepTimeMinutes,omitempty"`
+	// TaxCategory is optional (MO-017/018): omitted = prepared_food.
+	TaxCategory *string `json:"taxCategory,omitempty"`
 }
 
 // updateItemRequest is the JSON body for PUT /api/item/{itemId}
@@ -88,6 +91,9 @@ type updateItemRequest struct {
 	// PrepTimeMinutes is optional (1-240). Omitted → the item's current value
 	// is KEPT (not reset to 15), so older clients can't wipe it.
 	PrepTimeMinutes *int `json:"prepTimeMinutes,omitempty"`
+	// TaxCategory is optional (MO-017/018): omitted = keep the item's current
+	// category, so older clients editing an item don't reset grocery → prepared_food.
+	TaxCategory *string `json:"taxCategory,omitempty"`
 }
 
 // Item prep time bounds and default (contracts/product-catalog.yaml,
@@ -178,6 +184,7 @@ type bulkMenuImportRow struct {
 	ItemDietaryTags            []string `json:"itemDietaryTags,omitempty"`
 	ItemDisplayOrder           int      `json:"itemDisplayOrder"`
 	ItemPrepTimeMinutes        *int     `json:"itemPrepTimeMinutes,omitempty"` // optional, default 15
+	ItemTaxCategory            string   `json:"itemTaxCategory,omitempty"` // optional; "" = prepared_food (MO-018)
 	ModifierGroupName          *string  `json:"modifierGroupName,omitempty"`
 	ModifierGroupMinSelections *int     `json:"modifierGroupMinSelections,omitempty"`
 	ModifierGroupMaxSelections *int     `json:"modifierGroupMaxSelections,omitempty"`
@@ -253,12 +260,52 @@ type itemResponse struct {
 	DietaryTags     []string                `json:"dietaryTags"`
 	IsAvailable     bool                    `json:"isAvailable"`
 	IsSoldOut       bool                    `json:"isSoldOut"`
+	TaxCategory     string                  `json:"taxCategory"` // always present (MO-018)
 	DisplayOrder    int                     `json:"displayOrder"`
 	PrepTimeMinutes int                     `json:"prepTimeMinutes"`
 	CreatedAt       string                  `json:"createdAt"`
 	UpdatedAt       string                  `json:"updatedAt"`
 	ModifierGroups  []modifierGroupResponse `json:"modifierGroups"`
 }
+
+// catalogItem is the flat item response used by create / get / update /
+// sold-out / reorder: the db.Item fields plus taxCategory. Embedding keeps
+// the existing JSON shape and just adds the new field (db.Item lives in the
+// db package, which this ticket doesn't own).
+type catalogItem struct {
+	db.Item
+	TaxCategory string `json:"taxCategory"`
+}
+
+// catalogItemColumns is the SELECT list scanned by scanCatalogItem.
+const catalogItemColumns = `id, category_id, name, description, price_minor_units, currency_code, image_urls, dietary_tags, is_available, is_sold_out, display_order, prep_time_minutes, created_at, updated_at, tax_category`
+
+// scanCatalogItem scans one row selected with catalogItemColumns.
+func scanCatalogItem(row interface{ Scan(...any) error }) (catalogItem, error) {
+	var it catalogItem
+	err := row.Scan(&it.ID, &it.CategoryID, &it.Name, &it.Description, &it.PriceMinorUnits, &it.CurrencyCode,
+		&it.ImageURLs, &it.DietaryTags, &it.IsAvailable, &it.IsSoldOut, &it.DisplayOrder, &it.PrepTimeMinutes, &it.CreatedAt, &it.UpdatedAt,
+		&it.TaxCategory)
+	return it, err
+}
+
+// getCatalogItem loads one item (with taxCategory and prepTimeMinutes) by ID.
+func (h *ProductCatalogHandler) getCatalogItem(itemID string) (catalogItem, error) {
+	return scanCatalogItem(h.DB.QueryRow(`SELECT `+catalogItemColumns+` FROM items WHERE id = ?`, itemID))
+}
+
+// parseOptionalTaxCategory validates an optional taxCategory from a request.
+// nil → ("", true): the caller applies its own default (create: prepared_food,
+// update: keep current).
+func parseOptionalTaxCategory(v *string) (string, bool) {
+	if v == nil {
+		return "", true
+	}
+	c, ok := tax.ParseCategory(*v)
+	return string(c), ok
+}
+
+const invalidTaxCategoryMsg = "taxCategory must be one of prepared_food, grocery, non_taxable"
 
 type categoryResponse struct {
 	ID           string         `json:"id"`
@@ -902,6 +949,7 @@ func (h *ProductCatalogHandler) HandleListItems(w http.ResponseWriter, r *http.R
 			"dietaryTags":     item.DietaryTags,
 			"isAvailable":     item.IsAvailable,
 			"isSoldOut":       item.IsSoldOut,
+			"taxCategory":     item.TaxCategory,
 			"displayOrder":    item.DisplayOrder,
 			"prepTimeMinutes": item.PrepTimeMinutes,
 			"createdAt":       item.CreatedAt,
@@ -935,6 +983,14 @@ func (h *ProductCatalogHandler) HandleCreateItem(w http.ResponseWriter, r *http.
 		writeError(w, http.StatusBadRequest, "Name is required")
 		return
 	}
+	taxCategory, ok := parseOptionalTaxCategory(req.TaxCategory)
+	if !ok {
+		writeError(w, http.StatusBadRequest, invalidTaxCategoryMsg)
+		return
+	}
+	if taxCategory == "" {
+		taxCategory = string(tax.DefaultCategory)
+	}
 
 	// Prep time is optional on create and defaults to 15.
 	prepTime := defaultItemPrepMinutes
@@ -965,16 +1021,16 @@ func (h *ProductCatalogHandler) HandleCreateItem(w http.ResponseWriter, r *http.
 	now := time.Now()
 
 	_, err := h.DB.Exec(`
-		INSERT INTO items (id, category_id, name, description, price_minor_units, currency_code, image_urls, dietary_tags, is_available, is_sold_out, display_order, prep_time_minutes, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, id, categoryID, req.Name, req.Description, req.PriceMinorUnits, req.CurrencyCode, imageURLsStr, dietaryTagsStr, req.IsAvailable, req.IsSoldOut, req.DisplayOrder, prepTime, now, now)
+		INSERT INTO items (id, category_id, name, description, price_minor_units, currency_code, image_urls, dietary_tags, is_available, is_sold_out, display_order, prep_time_minutes, created_at, updated_at, tax_category)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, id, categoryID, req.Name, req.Description, req.PriceMinorUnits, req.CurrencyCode, imageURLsStr, dietaryTagsStr, req.IsAvailable, req.IsSoldOut, req.DisplayOrder, prepTime, now, now, taxCategory)
 	if err != nil {
 		log.Printf("❌ Failed to create item: %v", err)
 		writeError(w, http.StatusInternalServerError, "Failed to create item")
 		return
 	}
 
-	item := db.Item{
+	item := catalogItem{Item: db.Item{
 		ID:              id,
 		CategoryID:      categoryID,
 		Name:            req.Name,
@@ -989,7 +1045,7 @@ func (h *ProductCatalogHandler) HandleCreateItem(w http.ResponseWriter, r *http.
 		PrepTimeMinutes: prepTime,
 		CreatedAt:       now,
 		UpdatedAt:       now,
-	}
+	}, TaxCategory: taxCategory}
 
 	log.Printf("🍽️ Created item: %s (id: %s)", item.Name, item.ID)
 	writeJSON(w, http.StatusCreated, item)
@@ -1004,12 +1060,7 @@ func (h *ProductCatalogHandler) HandleGetItem(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	var item db.Item
-	err := h.DB.QueryRow(`
-		SELECT id, category_id, name, description, price_minor_units, currency_code, image_urls, dietary_tags, is_available, is_sold_out, display_order, prep_time_minutes, created_at, updated_at
-		FROM items
-		WHERE id = ?
-	`, itemID).Scan(&item.ID, &item.CategoryID, &item.Name, &item.Description, &item.PriceMinorUnits, &item.CurrencyCode, &item.ImageURLs, &item.DietaryTags, &item.IsAvailable, &item.IsSoldOut, &item.DisplayOrder, &item.PrepTimeMinutes, &item.CreatedAt, &item.UpdatedAt)
+	item, err := h.getCatalogItem(itemID)
 	if err == sql.ErrNoRows {
 		writeError(w, http.StatusNotFound, "Item not found")
 		return
@@ -1065,13 +1116,24 @@ func (h *ProductCatalogHandler) HandleUpdateItem(w http.ResponseWriter, r *http.
 		dietaryTagsStr = &s
 	}
 
+	// taxCategory: omitted → keep current (COALESCE with NULL keeps the column).
+	taxCategory, ok := parseOptionalTaxCategory(req.TaxCategory)
+	if !ok {
+		writeError(w, http.StatusBadRequest, invalidTaxCategoryMsg)
+		return
+	}
+	var taxCategoryArg any // nil → SQL NULL → COALESCE keeps the existing value
+	if taxCategory != "" {
+		taxCategoryArg = taxCategory
+	}
+
 	now := time.Now()
 	result, err := h.DB.Exec(`
 		UPDATE items
-		SET name = ?, description = ?, price_minor_units = ?, currency_code = ?, image_urls = ?, dietary_tags = ?, is_available = ?, is_sold_out = ?, display_order = ?,
-		    prep_time_minutes = COALESCE(?, prep_time_minutes), updated_at = ?
+		SET name = ?, description = ?, price_minor_units = ?, currency_code = ?, image_urls = ?, dietary_tags = ?, is_available = ?, is_sold_out = ?, display_order = ?, updated_at = ?,
+		    prep_time_minutes = COALESCE(?, prep_time_minutes), tax_category = COALESCE(?, tax_category)
 		WHERE id = ?
-	`, req.Name, req.Description, req.PriceMinorUnits, req.CurrencyCode, imageURLsStr, dietaryTagsStr, req.IsAvailable, req.IsSoldOut, req.DisplayOrder, req.PrepTimeMinutes, now, itemID)
+	`, req.Name, req.Description, req.PriceMinorUnits, req.CurrencyCode, imageURLsStr, dietaryTagsStr, req.IsAvailable, req.IsSoldOut, req.DisplayOrder, now, req.PrepTimeMinutes, taxCategoryArg, itemID)
 	if err != nil {
 		log.Printf("❌ Failed to update item: %v", err)
 		writeError(w, http.StatusInternalServerError, "Failed to update item")
@@ -1085,12 +1147,7 @@ func (h *ProductCatalogHandler) HandleUpdateItem(w http.ResponseWriter, r *http.
 	}
 
 	// Fetch updated item
-	var item db.Item
-	err = h.DB.QueryRow(`
-		SELECT id, category_id, name, description, price_minor_units, currency_code, image_urls, dietary_tags, is_available, is_sold_out, display_order, prep_time_minutes, created_at, updated_at
-		FROM items
-		WHERE id = ?
-	`, itemID).Scan(&item.ID, &item.CategoryID, &item.Name, &item.Description, &item.PriceMinorUnits, &item.CurrencyCode, &item.ImageURLs, &item.DietaryTags, &item.IsAvailable, &item.IsSoldOut, &item.DisplayOrder, &item.PrepTimeMinutes, &item.CreatedAt, &item.UpdatedAt)
+	item, err := h.getCatalogItem(itemID)
 	if err != nil {
 		log.Printf("❌ Failed to get updated item: %v", err)
 		writeError(w, http.StatusInternalServerError, "Failed to get updated item")
@@ -1161,12 +1218,7 @@ func (h *ProductCatalogHandler) HandleToggleSoldOut(w http.ResponseWriter, r *ht
 	}
 
 	// Fetch updated item
-	var item db.Item
-	err = h.DB.QueryRow(`
-		SELECT id, category_id, name, description, price_minor_units, currency_code, image_urls, dietary_tags, is_available, is_sold_out, display_order, prep_time_minutes, created_at, updated_at
-		FROM items
-		WHERE id = ?
-	`, itemID).Scan(&item.ID, &item.CategoryID, &item.Name, &item.Description, &item.PriceMinorUnits, &item.CurrencyCode, &item.ImageURLs, &item.DietaryTags, &item.IsAvailable, &item.IsSoldOut, &item.DisplayOrder, &item.PrepTimeMinutes, &item.CreatedAt, &item.UpdatedAt)
+	item, err := h.getCatalogItem(itemID)
 	if err != nil {
 		log.Printf("❌ Failed to get updated item: %v", err)
 		writeError(w, http.StatusInternalServerError, "Failed to get updated item")
@@ -1213,7 +1265,7 @@ func (h *ProductCatalogHandler) HandleReorderItems(w http.ResponseWriter, r *htt
 
 	// Fetch reordered items
 	rows, err := h.DB.Query(`
-		SELECT id, category_id, name, description, price_minor_units, currency_code, image_urls, dietary_tags, is_available, is_sold_out, display_order, prep_time_minutes, created_at, updated_at
+		SELECT `+catalogItemColumns+`
 		FROM items
 		WHERE category_id = ?
 		ORDER BY display_order ASC
@@ -1225,10 +1277,10 @@ func (h *ProductCatalogHandler) HandleReorderItems(w http.ResponseWriter, r *htt
 	}
 	defer rows.Close()
 
-	items := []db.Item{}
+	items := []catalogItem{}
 	for rows.Next() {
-		var item db.Item
-		if err := rows.Scan(&item.ID, &item.CategoryID, &item.Name, &item.Description, &item.PriceMinorUnits, &item.CurrencyCode, &item.ImageURLs, &item.DietaryTags, &item.IsAvailable, &item.IsSoldOut, &item.DisplayOrder, &item.PrepTimeMinutes, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		item, err := scanCatalogItem(rows)
+		if err != nil {
 			log.Printf("❌ Failed to scan item row: %v", err)
 			writeError(w, http.StatusInternalServerError, "Failed to scan item")
 			return
@@ -1237,7 +1289,7 @@ func (h *ProductCatalogHandler) HandleReorderItems(w http.ResponseWriter, r *htt
 	}
 
 	if items == nil {
-		items = []db.Item{}
+		items = []catalogItem{}
 	}
 
 	writeJSON(w, http.StatusOK, items)
@@ -1898,6 +1950,16 @@ func (h *ProductCatalogHandler) HandleBulkMenuImport(w http.ResponseWriter, r *h
 				Error:    prepTimeRangeError,
 			})
 		}
+		// itemTaxCategory is optional ("" = prepared_food) but must be valid if set.
+		if row.ItemTaxCategory != "" {
+			if _, ok := tax.ParseCategory(row.ItemTaxCategory); !ok {
+				errors = append(errors, bulkMenuImportRowError{
+					RowIndex: i,
+					Field:    "itemTaxCategory",
+					Error:    invalidTaxCategoryMsg,
+				})
+			}
+		}
 	}
 
 	// If there are validation errors, return them
@@ -2007,10 +2069,16 @@ func (h *ProductCatalogHandler) HandleBulkMenuImport(w http.ResponseWriter, r *h
 			dietaryTagsStr = &s
 		}
 
+		// Bulk import default: omitted / empty itemTaxCategory = prepared_food.
+		itemTaxCategory := row.ItemTaxCategory
+		if itemTaxCategory == "" {
+			itemTaxCategory = string(tax.DefaultCategory)
+		}
+
 		_, err = h.DB.Exec(`
-			INSERT INTO items (id, category_id, name, description, price_minor_units, currency_code, image_urls, dietary_tags, is_available, is_sold_out, display_order, prep_time_minutes, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, itemID, categoryID, row.ItemName, row.ItemDescription, row.ItemPriceMinorUnits, row.ItemCurrencyCode, imageURLsStr, dietaryTagsStr, true, false, row.ItemDisplayOrder, prepTime, now, now)
+			INSERT INTO items (id, category_id, name, description, price_minor_units, currency_code, image_urls, dietary_tags, is_available, is_sold_out, display_order, prep_time_minutes, created_at, updated_at, tax_category)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, itemID, categoryID, row.ItemName, row.ItemDescription, row.ItemPriceMinorUnits, row.ItemCurrencyCode, imageURLsStr, dietaryTagsStr, true, false, row.ItemDisplayOrder, prepTime, now, now, itemTaxCategory)
 		if err != nil {
 			log.Printf("❌ Failed to create item during bulk import: %v", err)
 			writeError(w, http.StatusInternalServerError, "Failed to create item")
@@ -2146,7 +2214,7 @@ func (h *ProductCatalogHandler) getCategoriesForMenu(menuID string) ([]categoryR
 // getItemsForCategory fetches all items for a category with nested modifier groups.
 func (h *ProductCatalogHandler) getItemsForCategory(categoryID string) ([]itemResponse, error) {
 	rows, err := h.DB.Query(`
-		SELECT id, category_id, name, description, price_minor_units, currency_code, image_urls, dietary_tags, is_available, is_sold_out, display_order, prep_time_minutes, created_at, updated_at
+		SELECT `+catalogItemColumns+`
 		FROM items
 		WHERE category_id = ?
 		ORDER BY display_order ASC
@@ -2158,8 +2226,8 @@ func (h *ProductCatalogHandler) getItemsForCategory(categoryID string) ([]itemRe
 
 	items := []itemResponse{}
 	for rows.Next() {
-		var item db.Item
-		if err := rows.Scan(&item.ID, &item.CategoryID, &item.Name, &item.Description, &item.PriceMinorUnits, &item.CurrencyCode, &item.ImageURLs, &item.DietaryTags, &item.IsAvailable, &item.IsSoldOut, &item.DisplayOrder, &item.PrepTimeMinutes, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		item, err := scanCatalogItem(rows)
+		if err != nil {
 			return nil, err
 		}
 
@@ -2190,6 +2258,7 @@ func (h *ProductCatalogHandler) getItemsForCategory(categoryID string) ([]itemRe
 			DietaryTags:     dietaryTags,
 			IsAvailable:     item.IsAvailable,
 			IsSoldOut:       item.IsSoldOut,
+			TaxCategory:     item.TaxCategory,
 			DisplayOrder:    item.DisplayOrder,
 			PrepTimeMinutes: item.PrepTimeMinutes,
 			CreatedAt:       item.CreatedAt.Format("2006-01-02T15:04:05Z"),

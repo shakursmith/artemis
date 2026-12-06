@@ -11,6 +11,7 @@ import (
 	"github.com/pantheon/artemis/govee"
 	"github.com/pantheon/artemis/handlers"
 	"github.com/pantheon/artemis/middleware"
+	"github.com/pantheon/artemis/tax"
 )
 
 func main() {
@@ -99,6 +100,21 @@ func main() {
 	reviewHandler := handlers.NewReviewHandler(database)
 	businessPhotosHandler := handlers.NewBusinessPhotosHandler(database)
 
+	// Tax provider for checkout quotes (MO-018). Manual (per-location rates)
+	// unless TAX_PROVIDER=stripe and STRIPE_SECRET_KEY are both set.
+	var taxProvider tax.TaxProvider = tax.NewManualRateProvider()
+	if cfg.EffectiveTaxProvider() == tax.ProviderStripe {
+		taxProvider = tax.NewStripeTaxProvider(cfg.StripeSecretKey)
+		log.Printf("🧾 Tax provider: Stripe Tax (make sure tax registrations exist for every store's state, or Stripe returns 0 tax)")
+	} else {
+		if cfg.TaxProvider == tax.ProviderStripe {
+			log.Printf("⚠️  TAX_PROVIDER=stripe but STRIPE_SECRET_KEY is empty — falling back to the manual tax provider")
+		}
+		log.Printf("🧾 Tax provider: manual (location tax rates)")
+	}
+	checkoutQuoteHandler := handlers.NewCheckoutQuoteHandler(database, taxProvider)
+	taxSettingsHandler := handlers.NewTaxSettingsHandler(database, taxProvider.Name())
+
 	// Profile endpoints
 	mux.HandleFunc("POST "+cfg.APIBasePath+"/profile", profileHandler.HandleCreateProfile)
 	mux.HandleFunc("GET "+cfg.APIBasePath+"/profile/{id}", profileHandler.HandleGetProfile)
@@ -151,6 +167,10 @@ func main() {
 	mux.HandleFunc("PUT "+cfg.APIBasePath+"/location/{id}", locationHandler.HandleUpdateLocation)
 	mux.HandleFunc("DELETE "+cfg.APIBasePath+"/location/{id}", locationHandler.HandleDeleteLocation)
 	mux.HandleFunc("POST "+cfg.APIBasePath+"/location/{locationId}/rooms", locationHandler.HandleCreateRoomForLocation)
+
+	// Location tax settings (MO-018, contracts/store-info.yaml) — admin endpoints
+	mux.HandleFunc("GET "+cfg.APIBasePath+"/location/{id}/tax-settings", taxSettingsHandler.HandleGetTaxSettings)
+	mux.HandleFunc("PUT "+cfg.APIBasePath+"/location/{id}/tax-settings", taxSettingsHandler.HandleUpdateTaxSettings)
 
 	// Room Trigger endpoints
 	mux.HandleFunc("POST "+cfg.APIBasePath+"/room/{roomId}/triggers", triggerHandler.HandleCreateTrigger)
@@ -255,6 +275,10 @@ func main() {
 	mux.HandleFunc("POST "+cfg.APIBasePath+"/cart/{cartId}/line-items", cartHandler.HandleAddLineItem)
 	mux.HandleFunc("PUT "+cfg.APIBasePath+"/cart/{cartId}/line-item/{lineItemId}", cartHandler.HandleUpdateLineItem)
 	mux.HandleFunc("DELETE "+cfg.APIBasePath+"/cart/{cartId}/line-item/{lineItemId}", cartHandler.HandleDeleteLineItem)
+
+	// Checkout price quote (MO-018, contracts/cart-checkout.yaml) — real tax,
+	// fees and tip suggestions; the client never calculates tax itself.
+	mux.HandleFunc("POST "+cfg.APIBasePath+"/cart/{cartId}/quote", checkoutQuoteHandler.HandleCreateQuote)
 
 	// Order endpoints (shop mode)
 	mux.HandleFunc("POST "+cfg.APIBasePath+"/orders", orderHandler.HandleCreateOrder)

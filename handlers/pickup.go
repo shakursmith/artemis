@@ -39,8 +39,9 @@ func NewPickupHandler(database *sql.DB) *PickupHandler {
 }
 
 // Error codes used by the pickup endpoints and POST /orders.
+// codeCartEmpty ("CART_EMPTY") is shared with the checkout quote endpoint and
+// declared in checkout_quote.go.
 const (
-	codeCartEmpty         = "CART_EMPTY"
 	codePickupUnavailable = "PICKUP_UNAVAILABLE"
 	codeInvalidPickupTime = "INVALID_PICKUP_TIME"
 )

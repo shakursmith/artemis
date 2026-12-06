@@ -236,6 +236,12 @@ var ShopSeedConfig = struct {
 	OpeningHours  string // JSON
 	OrderModes    string // JSON
 
+	// Location tax settings (MO-018), in milli-percent (9.5% = 9500).
+	// TaxRateMilliPercent applies to prepared food; GroceryTaxRateMilliPercent
+	// to grocery items (0 = groceries untaxed, as in most US states).
+	TaxRateMilliPercent        int
+	GroceryTaxRateMilliPercent int
+
 	// Rooms
 	Rooms []shopSeedRoom
 
@@ -282,6 +288,13 @@ var ShopSeedConfig = struct {
 	// "closed" (MO-010).
 	OpeningHours: `{"monday":{"ranges":[{"open":"06:00","close":"18:00"}]},"tuesday":{"ranges":[{"open":"06:00","close":"18:00"}]},"wednesday":{"ranges":[{"open":"06:00","close":"18:00"}]},"thursday":{"ranges":[{"open":"06:00","close":"18:00"}]},"friday":{"ranges":[{"open":"06:00","close":"18:00"}]},"saturday":{"ranges":[{"open":"07:00","close":"17:00"}]},"sunday":{"ranges":[{"open":"07:00","close":"17:00"}]}}`,
 	OrderModes:   `["pickup","dineIn"]`,
+
+	// A typical combined US café rate (state + county + city), groceries
+	// untaxed. Note: Oregon really has no sales tax; 9.5% is used here so the
+	// seed shop reproduces the contract's worked example (2 lattes + beans →
+	// $1.00 tax) for manual validation. Change it via PUT tax-settings.
+	TaxRateMilliPercent:        9500,
+	GroceryTaxRateMilliPercent: 0,
 
 	// === Rooms ===
 	Rooms: []shopSeedRoom{
@@ -485,11 +498,13 @@ func SeedShopData(database *sql.DB) error {
 
 	// 2. Create the location with structured address, timezone, and hours
 	_, err = tx.Exec(
-		`INSERT INTO locations (id, business_id, name, street, city, state, postal_code, country, timezone, opening_hours, order_modes_json, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO locations (id, business_id, name, street, city, state, postal_code, country, timezone, opening_hours, order_modes_json,
+		                        tax_rate_milli_percent, grocery_tax_rate_milli_percent, tax_settings_updated_at, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		cfg.LocationID, cfg.BusinessID, cfg.LocationName,
 		cfg.Street, cfg.City, cfg.State, cfg.PostalCode, cfg.Country,
-		cfg.Timezone, cfg.OpeningHours, cfg.OrderModes, now, now,
+		cfg.Timezone, cfg.OpeningHours, cfg.OrderModes,
+		cfg.TaxRateMilliPercent, cfg.GroceryTaxRateMilliPercent, now, now, now,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to seed location: %w", err)

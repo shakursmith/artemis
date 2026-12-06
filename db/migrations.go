@@ -501,6 +501,39 @@ var migrations = []string{
 		FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE CASCADE,
 		FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE
 	);`,
+
+	// checkout_quotes table — server-calculated checkout prices (MO-017 contract, MO-018).
+	// POST /api/cart/{cartId}/quote saves one row per call. A quote is valid for
+	// 15 minutes (expires_at) and can be used for one order (used_at).
+	// cart_fingerprint is a SHA-256 of the cart contents + prices at quote time;
+	// POST /orders compares it to the live cart to detect changes (QUOTE_STALE).
+	// lines / tax_breakdown / fees are JSON arrays (QuoteLine, TaxBreakdownEntry,
+	// QuoteFee) so the order can be built from exactly what was quoted.
+	// payload is the full CheckoutQuote response JSON as returned to the client.
+	// provider_calculation_id holds the Stripe tax calculation ID (NULL for manual).
+	// Deleting the cart deletes its quotes.
+	`CREATE TABLE IF NOT EXISTS checkout_quotes (
+		id TEXT PRIMARY KEY,
+		cart_id TEXT NOT NULL,
+		location_id TEXT NOT NULL,
+		cart_fingerprint TEXT NOT NULL,
+		currency_code TEXT NOT NULL DEFAULT 'USD',
+		subtotal_minor_units INTEGER NOT NULL,
+		tax_minor_units INTEGER NOT NULL,
+		fees_minor_units INTEGER NOT NULL DEFAULT 0,
+		total_before_tip_minor_units INTEGER NOT NULL,
+		lines TEXT NOT NULL DEFAULT '[]',
+		tax_breakdown TEXT NOT NULL DEFAULT '[]',
+		fees TEXT NOT NULL DEFAULT '[]',
+		payload TEXT NOT NULL DEFAULT '{}',
+		tax_provider TEXT NOT NULL CHECK (tax_provider IN ('manual', 'stripe')),
+		provider_calculation_id TEXT,
+		expires_at DATETIME NOT NULL,
+		used_at DATETIME,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		FOREIGN KEY (cart_id) REFERENCES carts(id) ON DELETE CASCADE,
+		FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE CASCADE
+	);`,
 }
 
 // RunMigrations executes all schema migrations against the given database connection.
@@ -527,6 +560,10 @@ func RunMigrations(db *sql.DB) error {
 
 		// Index for order_events table to optimize SSE event replay
 		`CREATE INDEX IF NOT EXISTS idx_order_events_location_id_created_at ON order_events(location_id, created_at DESC)`,
+
+		// Quotes are looked up by cart (POST /orders) and swept by expiry (cleanup job).
+		`CREATE INDEX IF NOT EXISTS idx_checkout_quotes_cart_id ON checkout_quotes(cart_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_checkout_quotes_expires_at ON checkout_quotes(expires_at)`,
 	}
 	for _, idx := range indexMigrations {
 		if _, err := db.Exec(idx); err != nil {
@@ -600,6 +637,20 @@ func RunMigrations(db *sql.DB) error {
 		// ON DELETE SET NULL so deleting the item just clears the feature.
 		`ALTER TABLE businesses ADD COLUMN featured_item_id TEXT REFERENCES items(id) ON DELETE SET NULL`,
 
+		// Item tax category (MO-017 contract, MO-018). Decides which location
+		// rate taxes the item at checkout: prepared_food (main rate, default),
+		// grocery (grocery rate), non_taxable (0). Existing items become
+		// prepared_food, which matches the old behavior (everything taxed).
+		`ALTER TABLE items ADD COLUMN tax_category TEXT NOT NULL DEFAULT 'prepared_food' CHECK (tax_category IN ('prepared_food', 'grocery', 'non_taxable'))`,
+
+		// Location tax settings (MO-017 contract, MO-018). Rates are integer
+		// milli-percent (9.5% = 9500) so no floating point touches money.
+		// tax_rate_milli_percent is added separately in
+		// migrateLocationTaxRate because it needs a one-time backfill.
+		`ALTER TABLE locations ADD COLUMN grocery_tax_rate_milli_percent INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE locations ADD COLUMN tax_included_in_prices BOOLEAN NOT NULL DEFAULT 0`,
+		`ALTER TABLE locations ADD COLUMN tax_settings_updated_at DATETIME`,
+
 		// --- MO-010: pickup estimates (contracts/pickup.yaml "Migration notes") ---
 
 		// prep_time_minutes is how long an item takes to make. It drives the
@@ -636,6 +687,11 @@ func RunMigrations(db *sql.DB) error {
 		}
 	}
 
+	// Add locations.tax_rate_milli_percent and backfill existing rows (MO-018).
+	if err := migrateLocationTaxRate(db); err != nil {
+		return fmt.Errorf("failed to migrate locations.tax_rate_milli_percent: %w", err)
+	}
+
 	// Fix profile_id constraint in rooms table — this migration makes profile_id nullable
 	// so that rooms can belong to either a profile (home mode) OR a location (shop mode).
 	// Added in Prompt 14A after discovering the old schema had NOT NULL on profile_id.
@@ -655,6 +711,37 @@ func RunMigrations(db *sql.DB) error {
 		return fmt.Errorf("failed to seed system templates: %w", err)
 	}
 
+	return nil
+}
+
+// legacyTaxRateMilliPercent is the 9% rate orders used to hardcode. Locations
+// that existed before tax settings get it so totals don't change at rollout
+// until an owner sets the real rate.
+const legacyTaxRateMilliPercent = 9000
+
+// migrateLocationTaxRate adds the nullable locations.tax_rate_milli_percent
+// column. NULL means "not configured" (quotes return 502 TAX_UNAVAILABLE), so
+// it has no default. Rows that exist at the moment the column is first added
+// are backfilled with the legacy 9% rate.
+//
+// The backfill only runs when the ALTER actually adds the column. On later
+// startups the ALTER fails with "duplicate column name" and we skip it, so a
+// location created afterwards keeps NULL until its owner sets a rate.
+func migrateLocationTaxRate(db *sql.DB) error {
+	_, err := db.Exec(`ALTER TABLE locations ADD COLUMN tax_rate_milli_percent INTEGER CHECK (tax_rate_milli_percent BETWEEN 0 AND 20000)`)
+	if err != nil {
+		if strings.Contains(err.Error(), "duplicate column name") {
+			return nil // already migrated
+		}
+		return err
+	}
+	res, err := db.Exec(`UPDATE locations SET tax_rate_milli_percent = ? WHERE tax_rate_milli_percent IS NULL`, legacyTaxRateMilliPercent)
+	if err != nil {
+		return fmt.Errorf("failed to backfill tax rates: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		log.Printf("🧾 Backfilled %d existing location(s) with the legacy 9%% tax rate", n)
+	}
 	return nil
 }
 
