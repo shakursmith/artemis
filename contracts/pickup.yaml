@@ -101,17 +101,35 @@ info:
     ```
     candidate = estimatedReadyAt
     if paused: candidate = max(candidate, pickupPausedUntil)
-    slot      = ceil15(candidate)                       // 15-min boundary, location tz
-    if slot is outside opening hours:
-        next  = the next open range starting after slot
-        slot  = ceil15(next.open + prep)                // kitchen can't start before opening;
+
+    // Walk the open ranges in time order, starting with the range open now
+    // (if any) and only considering ranges whose close is after candidate.
+    for each open range R:
+        start = candidate
+        if R.open > now:                                // R hasn't opened yet:
+            start = max(start, R.open + prep)           // kitchen can't start before opening;
                                                         // busy buffer is not carried forward
-    if slot > now + 7 days: slot = null                 // nothing bookable
+        slot = ceil15(start)                            // 15-min boundary, location tz
+        if slot > now + 7 days: return null             // nothing bookable
+        if R.open <= slot < R.close: return slot        // found it
+        // otherwise the slot spilled past R.close: try the next range
+
+    return null                                         // no range in the window qualifies
     ```
 
-    A slot is "inside opening hours" when `open <= slot < close` for some range
-    on its local date (half-open, same as above). `ceil15(next.open + prep)`
-    must itself be inside that range, otherwise move on to the next range.
+    Notes:
+
+    - The `R.open + prep` term applies to **every** range that opens after
+      `now`, including today's range when the shop is closed now and opens
+      soon. It does not apply to the range that is open now (the kitchen is
+      already running).
+    - The range is chosen by the slot, not by `candidate`: if `ceil15(start)`
+      lands at or after `R.close`, R is skipped even when `candidate` was
+      inside it.
+    - "Inside opening hours" is the same half-open rule as above:
+      `R.open <= slot < R.close`, with overnight ranges running past midnight.
+    - Locations with no hours configured have no ranges to walk:
+      `earliestScheduledSlot = ceil15(candidate)` (still null if past 7 days).
 
     ### Worked example
 
@@ -156,10 +174,27 @@ info:
     **Paused until 13:10 local:** `unavailableReason = paused`,
     `earliestScheduledSlot = ceil15(max(12:40, 13:10)) = 13:15`.
 
+    **Closed now, opens soon** (busy mode off): same cart, but now is
+    **06:50 local** (`2026-12-05T14:50:00Z`) and the shop opens at 07:00 today.
+
+    ```
+    ready     = ceil5(06:50 + 19m) = ceil5(07:09) = 07:10
+    standardAvailable = false, unavailableReason = closed
+    R         = today 07:00–17:00, and R.open (07:00) > now (06:50), so
+    start     = max(07:10, 07:00 + 19m)  = max(07:10, 07:19) = 07:19
+    earliest  = ceil15(07:19)            = 07:30   (inside R)  = 2026-12-05T15:30:00Z
+    ```
+
+    Without the `R.open + prep` term this would wrongly give
+    `ceil15(07:10) = 07:15`, which the kitchen can't make: it only starts at
+    07:00, so 19 minutes of prep finishes at 07:19 at the earliest.
+
     ## Error responses
 
     Errors keep the standard `{"error": "..."}` shape. Pickup errors add a
-    machine-readable `code` (and, where useful, a `reason` plus extra fields).
+    machine-readable `code`. The two `POST /orders` errors also carry
+    `reason`, `pickupPausedUntil`, and `earliestScheduledSlot` (see the `Error`
+    schema in cart-checkout.yaml); the endpoints in this file never do.
     Clients that only read `error` keep working.
 
     | Status | `code`                 | When                                              |
@@ -402,6 +437,18 @@ paths:
                     unavailableReason: closing_soon
                     pickupPausedUntil: null
                     earliestScheduledSlot: "2026-12-06T15:30:00Z"
+                closedOpensSoon:
+                  summary: Closed now (06:50 PST), opens 07:00, busy mode off
+                  value:
+                    estimatedPrepMinutes: 19
+                    busyBufferMinutes: 0
+                    estimatedReadyAt: "2026-12-05T15:10:00Z"
+                    rangeLowAt: "2026-12-05T15:10:00Z"
+                    rangeHighAt: "2026-12-05T15:20:00Z"
+                    standardAvailable: false
+                    unavailableReason: closed
+                    pickupPausedUntil: null
+                    earliestScheduledSlot: "2026-12-05T15:30:00Z"
         '400':
           description: |
             `locationId` missing or not a UUID (no `code`), or the cart has no
@@ -450,7 +497,9 @@ paths:
         A slot is listed when it is:
         - on a 15-minute boundary in the location's timezone
         - inside opening hours for that date (special hours apply)
-        - at or after the earliest scheduled slot
+        - at or after the earliest scheduled slot (computed with the
+          "Earliest scheduled slot" algorithm, so on a day the shop has not
+          opened yet the first slot is at least `open + prep` rounded up to 15)
         - at most 7 days from now
 
         With `cartId`, "earliest" is that cart's `earliestScheduledSlot`.
@@ -671,7 +720,10 @@ components:
           nullable: true
           description: |
             First 15-minute slot (location tz) at or after `estimatedReadyAt`,
-            after any pause, inside opening hours. Null if none in the next 7 days.
+            after any pause, and inside an open range R. If R opens after now,
+            the slot is also at or after `R.open + estimatedPrepMinutes` (the
+            kitchen can't start before opening). See "Earliest scheduled slot"
+            in the API description. Null if none in the next 7 days.
           example: "2026-12-05T20:45:00Z"
 
     PickupSlots:
@@ -706,8 +758,13 @@ components:
     Error:
       type: object
       description: |
-        Standard Artemis error. `code` and the extra fields are only present
-        for the pickup errors listed in the API description.
+        Standard Artemis error returned by the pickup endpoints in this file
+        (`pickup-settings`, `pickup-estimate`, `pickup-slots`): `error`, plus
+        `code` for `CART_EMPTY`. These endpoints never return `reason`,
+        `pickupPausedUntil`, or `earliestScheduledSlot` on an error; those
+        context fields only appear on `POST /orders` pickup errors
+        (`PICKUP_UNAVAILABLE` / `INVALID_PICKUP_TIME`), whose shape is the
+        `Error` schema in cart-checkout.yaml.
       required:
         - error
       properties:
@@ -717,5 +774,7 @@ components:
           example: "Location not found"
         code:
           type: string
-          enum: [CART_EMPTY, PICKUP_UNAVAILABLE, INVALID_PICKUP_TIME]
-          description: Machine-readable error code. Absent for generic errors.
+          enum: [CART_EMPTY]
+          description: |
+            Machine-readable error code. Absent for generic errors. The
+            pickup endpoints in this file only ever return `CART_EMPTY`.
