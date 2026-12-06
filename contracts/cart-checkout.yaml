@@ -1,7 +1,7 @@
 openapi: 3.0.0
 info:
   title: Artemis Cart and Checkout API
-  version: 1.1.0
+  version: 1.2.0
   description: |
     Cart, order, and checkout API for managing customer orders in shop mode.
 
@@ -402,29 +402,256 @@ info:
       Clients should pick times from `GET /location/{id}/pickup-slots` (or
       round to the slot grid) before this ships.
 
-    ## Order Lifecycle
+    ## Order Lifecycle (state machine, MO-028)
 
-    Order status transitions follow a defined flow:
+    Every order moves through a fixed set of statuses. The server enforces the
+    transitions below on `PUT /order/{orderId}/status` (business) and
+    `PUT /order/{orderId}/cancel` (customer). Before MO-028 any status could
+    be set from any non-completed status; that is no longer allowed.
 
-    1. **pending** → Order created, awaiting business confirmation
-    2. **confirmed** → Business accepted the order, will fulfill it
-    3. **preparing** → Business is actively preparing the order
-    4. **ready** → Order is ready for pickup/delivery
-    5. **completed** → Customer received the order
-    6. **cancelled** → Order was cancelled (by customer or business)
+    1. **pending** → Order created, waiting for the business to accept it
+    2. **confirmed** → Business accepted the order and will make it
+    3. **preparing** → Business is making the order
+    4. **ready** → Order is ready for pickup
+    5. **completed** → Customer picked the order up (terminal)
+    6. **cancelled** → Business declined/cancelled, customer cancelled, or the
+       order timed out (terminal). Refunded if the payment was captured.
 
-    ### Status Transitions and Triggers
+    ```
+    pending ──accept──▶ confirmed ──▶ preparing ──▶ ready ──▶ completed
+       │                   │             │           │
+       └──reject/cancel────┴─────────────┴───────────┴──▶ cancelled   (refund if captured)
+    ```
+    `confirmed → ready` is also allowed, so a quick order can skip `preparing`.
 
-    | From | To | Trigger |
-    |------|-------|---------|
-    | pending | confirmed | Business accepts order |
-    | pending | cancelled | Business or customer cancels |
-    | confirmed | preparing | Business starts preparation |
-    | confirmed | cancelled | Business or customer cancels |
-    | preparing | ready | Business marks order ready |
-    | preparing | cancelled | Business cancels (e.g., ran out of ingredient) |
-    | ready | completed | Customer picks up order |
-    | ready | cancelled | Business cancels (e.g., customer no-show after timeout) |
+    ### Allowed transitions
+
+    | From \ To  | pending | confirmed | preparing | ready | completed | cancelled |
+    |------------|---------|-----------|-----------|-------|-----------|-----------|
+    | pending    | 200 (no-op) | ✅ accept | 409 | 409 | 409 | ✅ decline |
+    | confirmed  | 409 | 200 (no-op) | ✅ | ✅ | 409 | ✅ cancel |
+    | preparing  | 409 | 409 | 200 (no-op) | ✅ | 409 | ✅ cancel |
+    | ready      | 409 | 409 | 409 | 200 (no-op) | ✅ | ✅ cancel (e.g. no-show) |
+    | completed  | 409 | 409 | 409 | 409 | 200 (no-op) | 409 |
+    | cancelled  | 409 | 409 | 409 | 409 | 409 | 200 (no-op) |
+
+    - `pending` is never a valid request value (400 `INVALID_STATUS`); the
+      "pending" column only exists so the table is complete.
+    - **Idempotent re-send:** sending the order's current status returns
+      **200** with the order unchanged. No refund, no push, no SSE event, and
+      `reason`/`note` in the body are ignored (the stored ones are kept). This
+      makes double-taps and retries after a timeout safe.
+    - **Anything else** returns **409** with `code: INVALID_TRANSITION` and
+      the order's `currentStatus`, so the client can refresh its UI:
+      ```json
+      {
+        "error": "Cannot change order from completed to cancelled",
+        "code": "INVALID_TRANSITION",
+        "currentStatus": "completed"
+      }
+      ```
+    - `completed` and `cancelled` are terminal. A refunded order can't be
+      re-opened; the customer has to order again.
+
+    ### Who can do what
+
+    | Actor | Endpoint | Allowed |
+    |-------|----------|---------|
+    | Business (staff app / kiosk) | `PUT /order/{orderId}/status` | Every ✅ transition above |
+    | Customer | `PUT /order/{orderId}/cancel` | `pending → cancelled`, `confirmed → cancelled` only. Other statuses → 400 (unchanged), now with `code: INVALID_TRANSITION` and `currentStatus` |
+    | System (auto-accept) | order creation | Creates the order directly as `confirmed` (see Auto-accept) |
+    | System (timeout job) | background | `pending → cancelled` with `reason: no_response` (see Pending timeout) |
+
+    Note: the customer cancel endpoint is `PUT` (that's what Artemis serves
+    today, `main.go`), not `POST`. MO-028 doesn't change the method.
+
+    ### Decline vs cancel
+
+    Declining and cancelling are the **same transition** (`→ cancelled`) and
+    the same refund. Only the wording differs:
+    - Order is `pending` → the staff UI button says **"Decline"**, and the
+      customer push says **"Order declined"**.
+    - Order is `confirmed`/`preparing`/`ready` → the button says **"Cancel"**,
+      and the push says **"Order cancelled"**.
+    The server picks the push wording from the status the order had *before*
+    the change. Clients that need to show the wording later (order history)
+    can use `statusReason`: `no_response` reads as "not accepted", and
+    `customer_request` reads as "you cancelled".
+
+    ### Reasons and notes
+
+    `PUT /order/{orderId}/status` takes an optional `reason` code and `note`:
+
+    ```json
+    { "status": "cancelled", "reason": "item_unavailable", "note": "Out of oat milk" }
+    ```
+
+    - `reason` is **required when `status` is `cancelled`** (see the rollout
+      note below) and optional for other statuses. The server stores reasons
+      only for cancellations; for other transitions it validates them but
+      doesn't save them, so `statusReason` stays null.
+    - `note` is free text, at most **200 characters** (counted as Unicode
+      characters after trimming whitespace). Longer → 400 `NOTE_TOO_LONG`. An
+      empty/whitespace-only note is treated as no note.
+    - Unknown `reason` → 400 `INVALID_REASON`.
+
+    | Code | Set by | Meaning | Customer-facing text (push body / order screen) |
+    |------|--------|---------|-------------------------------------------------|
+    | `item_unavailable` | staff | An item is out of stock | "An item in your order is unavailable." |
+    | `too_busy` | staff | Kitchen is too busy | "The shop is too busy to take your order right now." |
+    | `closing_soon` | staff | Shop is about to close | "The shop is closing soon." |
+    | `kitchen_issue` | staff | Equipment/kitchen problem | "The shop is having a kitchen issue." |
+    | `customer_request` | staff or system | Customer asked to cancel (by phone/in person), or used the customer cancel endpoint | "Cancelled at your request." |
+    | `no_response` | **system only** | Nobody accepted within the timeout | "The shop didn't respond in time." |
+    | `other` | staff | Anything else; **`note` is required** (422 `NOTE_REQUIRED` without it) | The `note` text |
+
+    - `no_response` is reserved for the timeout job. Sending it from a client
+      → 400 `INVALID_REASON`.
+    - The customer cancel endpoint takes no body and always records
+      `statusReason: customer_request`, `statusNote: null`.
+    - The push body is the customer-facing text followed by
+      " You've been refunded." when a refund was issued. If staff added a
+      `note`, the order screen may show it under the reason text; the push
+      uses the note only for `other`.
+
+    Orders return the stored values as `statusReason` and `statusNote`. Both
+    are `null` unless `status` is `cancelled` (and `statusNote` is also null
+    when no note was given). Orders cancelled before MO-028 have
+    `statusReason: null`; clients should show a generic "Cancelled".
+
+    ### Rollout: `reason` on cancel is a soft requirement for one release
+
+    Older clients (and the current kiosk) send `{"status": "cancelled"}` with
+    no `reason`. To stay backwards compatible:
+
+    - **This release:** a cancel without `reason` is **accepted** and stored
+      as `statusReason: other` with `statusNote: null` (the "`other` needs a
+      note" rule is skipped only in this defaulted case). The response adds
+      the header `Deprecation: true` so old clients can be found in logs, the
+      same pattern as `quoteId` (MO-017). Non-cancel transitions without
+      `reason` are fine forever.
+    - **Next release:** a cancel without `reason` returns **422**
+      `REASON_REQUIRED`:
+      ```json
+      { "error": "reason is required when cancelling an order", "code": "REASON_REQUIRED" }
+      ```
+    - Sending `reason: other` explicitly without a `note` is a new
+      combination, so it returns 422 `NOTE_REQUIRED` starting now.
+
+    **Why default to `other` and not reject now:** the kiosk's cancel button
+    would break the day this ships if Artemis returned 422 before Apollo
+    sends reasons. Defaulting keeps every cancel working and still leaves a
+    record that the reason is unknown.
+
+    ### Check order on PUT /order/{orderId}/status
+
+    The server returns the **first** failure, in this order:
+    1. Body → 400: malformed JSON (`INVALID_REQUEST`), `status` missing or not
+       one of confirmed/preparing/ready/completed/cancelled (`INVALID_STATUS`),
+       unknown or system-only `reason` (`INVALID_REASON`), `note` over 200
+       characters (`NOTE_TOO_LONG`).
+    2. Order → 404 `ORDER_NOT_FOUND`.
+    3. Same status as now → **200** no-op (stop here).
+    4. Transition → 409 `INVALID_TRANSITION`.
+    5. Cancel rules → 422 `REASON_REQUIRED` (next release only),
+       `NOTE_REQUIRED`.
+    6. Refund (if cancelling a captured payment) → 500 on provider failure;
+       the status is not changed if the refund fails.
+    7. Save, broadcast `order_updated` over SSE, send push (best-effort,
+       never fails the request), return 200.
+
+    ### Error codes (order status, MO-028)
+
+    | Endpoint | Status | code | Meaning / client action |
+    |----------|--------|------|--------------------------|
+    | status | 400 | `INVALID_REQUEST` | Malformed JSON |
+    | status | 400 | `INVALID_STATUS` | `status` missing or not an allowed value (incl. `pending`) |
+    | status | 400 | `INVALID_REASON` | Unknown `reason`, or `no_response` sent by a client |
+    | status | 400 | `NOTE_TOO_LONG` | `note` over 200 characters |
+    | status | 404 | `ORDER_NOT_FOUND` | Unknown order |
+    | status | 409 | `INVALID_TRANSITION` | Not allowed from the current status. Body has `currentStatus`; refresh the order |
+    | status | 422 | `REASON_REQUIRED` | Cancel without `reason` (**next release**; this release defaults to `other`) |
+    | status | 422 | `NOTE_REQUIRED` | `reason: other` without a `note` |
+    | cancel | 400 | `INVALID_TRANSITION` | Customer cancel when not `pending`/`confirmed`. Status stays 400 for compatibility; body has `currentStatus` |
+    | cancel | 404 | `ORDER_NOT_FOUND` | Unknown order |
+
+    ## Auto-accept (MO-028)
+
+    Each location has `autoAcceptOrders` (bool, default **false**) in its
+    pickup settings (`GET/PUT /location/{locationId}/pickup-settings`; see
+    contracts/store-info.yaml "Order acceptance settings") and in the
+    shop-config bootstrap (`pickupSettings.autoAcceptOrders`).
+
+    - **false (default, today's behavior):** `POST /orders` creates the order
+      as `pending`. Staff devices get an action-needed `new_order` push.
+    - **true:** `POST /orders` creates the order directly as **`confirmed`**
+      (the response already says `confirmed`). The customer gets the
+      `order_accepted` push right away, and staff devices get an
+      informational `new_order_auto_accepted` push (no sound).
+    - The setting is read when the order is created. Changing it doesn't
+      affect existing orders (already-pending orders still need a tap, or
+      time out).
+    - Applies to both `asap` and `order-ahead` orders.
+    - The SSE `new_order` event is sent either way; the kiosk reads
+      `order.status` to tell them apart.
+
+    ## Pending timeout (MO-028)
+
+    An **asap** order still `pending` after `ORDER_ACCEPT_TIMEOUT_MINUTES`
+    (server env var, default **10**; `0` disables the timeout) is cancelled
+    by the server:
+
+    - `status: cancelled`, `statusReason: no_response`, `statusNote: null`.
+    - Refunded if the payment was captured (same refund as a staff cancel).
+    - SSE `order_updated` is broadcast and the customer gets the
+      `order_cancelled` push with title "Order not accepted" (see
+      contracts/push-notifications.yaml).
+    - The clock starts at the order's `createdAt`.
+    - A background job checks about once a minute, so an order may be
+      cancelled up to ~1 minute after the deadline. If staff accept the order
+      at the same moment, whichever write lands first wins; the other gets a
+      409 `INVALID_TRANSITION` (staff) or is skipped (job). Implementations
+      must make the update conditional (`... WHERE status = 'pending'`).
+    - **`order-ahead` orders never time out this way**: they can be accepted
+      any time before pickup. (Known gap: a scheduled order nobody accepts
+      stays `pending`. A follow-up can expire them at `requestedPickupTime`.)
+    - Auto-accepted orders are never `pending`, so they never time out.
+
+    ## Customer name on orders (MO-028)
+
+    Order responses (`GET /order/{orderId}`, `GET /customer/{customerId}/orders`,
+    `GET /location/{locationId}/orders`, status/cancel responses, and the SSE
+    `order` payload) include `customerFirstName` (nullable string), read from
+    `customers.first_name` at request time (not stored on the order).
+
+    It is `null` when:
+    - the customer has blocked sharing with the order's business
+      (`customer_sharing_settings.blocked_businesses` contains the
+      `businessId`), or
+    - the customer row has no name.
+    Every `sharing_level` (minimal / standard / full) includes the first
+    name, so the level itself never hides it. The UI shows **"Guest"** when
+    the value is null.
+
+    ## Push notifications (MO-028)
+
+    Status changes also send APNs pushes to the customer's devices and to
+    staff devices at the location. Device registration, the event table,
+    payload shape, and server config are in
+    **contracts/push-notifications.yaml**. Pushes are best-effort: a push
+    failure never fails or rolls back an order request.
+
+    ## Before production: authentication (known gap)
+
+    Artemis has no user accounts or auth middleware yet (only CORS +
+    logging). **Anyone who knows an order ID can call
+    `PUT /order/{orderId}/status` or `PUT /order/{orderId}/cancel`**, and
+    anyone can register a device for any customer or location. This is
+    accepted for the prototype. Before production:
+    - staff accounts, and per-location authorization on
+      `PUT /order/{orderId}/status` and staff push registration;
+    - customer auth, and a check that the caller owns the order on
+      `PUT /order/{orderId}/cancel` and customer push registration.
 
     ## Payment Model
 
@@ -438,10 +665,13 @@ info:
 
     ## Cancellations and Refunds
 
-    Cancellation rules:
+    Cancellation rules (see "Allowed transitions" above):
     - Customer can cancel when status is pending or confirmed
-    - Business can cancel at any status except completed
-    - Cancellation after payment capture triggers a refund
+    - Business can cancel from pending, confirmed, preparing, or ready
+      (never from completed)
+    - The pending-timeout job cancels asap orders nobody accepted
+    - Cancellation after payment capture triggers a full refund; payment is
+      captured at order creation, so a decline is always cancel + refund
 
     Payment status handles refunds:
     - "refunded" indicates a full refund was issued
@@ -460,6 +690,10 @@ info:
     **SSE Event Types:**
     - "new_order": A new order arrived for the location
     - "order_updated": An order status changed (e.g., customer cancelled)
+
+    The `order` in each event is a full `OrderWithItems`, so it carries the
+    MO-028 fields (`statusReason`, `statusNote`, `customerFirstName`). An
+    idempotent status re-send (same status) does not emit an event.
 
     **Reconnect Behavior:**
     - SSE connections include a Last-Event-ID header on reconnect
@@ -504,6 +738,8 @@ info:
     - `requested_pickup_time` (timestamp, nullable - only for order-ahead)
     - `estimated_ready_at` (timestamp, nullable - set for asap orders at creation)
     - `status` (enum: pending, confirmed, preparing, ready, completed, cancelled)
+    - `status_reason` (TEXT, nullable; one of the reason codes) — added in MO-028, set only when cancelled
+    - `status_note` (TEXT, nullable, ≤200 chars) — added in MO-028, set only when cancelled
     - `subtotal_minor_units` (integer)
     - `tax_minor_units` (integer)
     - `fees_minor_units` (integer, default 0) — added in MO-017
@@ -518,7 +754,11 @@ info:
     - `payment_status` (enum: unpaid, authorized, captured, failed, refunded)
     - `created_at` (timestamp)
     - `updated_at` (timestamp)
-    - Index on (location_id, status) for kiosk queries
+    - Index on (location_id, status) for kiosk queries (also used by the
+      MO-028 pending-timeout job: `status = 'pending' AND order_type = 'asap'
+      AND created_at < now - timeout`)
+    - No `customer_first_name` column: `customerFirstName` is joined from
+      `customers` (and checked against `customer_sharing_settings`) at read time
     - Index on (customer_id, created_at) for customer order history
 
     ### checkout_quotes (added in MO-017)
@@ -593,6 +833,9 @@ components:
           also adds `unavailableLineItemIds`; see UnavailableItemsError).
         - Pickup errors (MO-009) from `POST /orders`: `code` plus `reason`,
           `pickupPausedUntil`, and `earliestScheduledSlot`.
+        - Order status errors (MO-028) from `PUT /order/{orderId}/status` and
+          `PUT /order/{orderId}/cancel`: `code`, plus `currentStatus` on
+          INVALID_TRANSITION.
         All extra fields are optional. Clients that only read `error` keep
         working.
       properties:
@@ -623,6 +866,14 @@ components:
             # Pickup (MO-009)
             - PICKUP_UNAVAILABLE
             - INVALID_PICKUP_TIME
+            # Order status / lifecycle (MO-028)
+            - INVALID_STATUS
+            - INVALID_REASON
+            - NOTE_TOO_LONG
+            - ORDER_NOT_FOUND
+            - INVALID_TRANSITION
+            - REASON_REQUIRED
+            - NOTE_REQUIRED
           example: "QUOTE_STALE"
         reason:
           type: string
@@ -649,6 +900,12 @@ components:
           description: |
             Present on both pickup errors: the slot the client can offer
             instead (null if nothing is bookable in the next 7 days).
+        currentStatus:
+          type: string
+          enum: [pending, confirmed, preparing, ready, completed, cancelled]
+          description: |
+            Present on `INVALID_TRANSITION` (MO-028): the order's status right
+            now, so the client can refresh without another request.
       required:
         - error
       example:
@@ -1211,8 +1468,40 @@ components:
         status:
           type: string
           enum: [pending, confirmed, preparing, ready, completed, cancelled]
-          description: Current order status
+          description: |
+            Current order status. See "Order Lifecycle" for allowed
+            transitions. Orders at a location with `autoAcceptOrders: true`
+            start as `confirmed` instead of `pending` (MO-028).
           example: "pending"
+        statusReason:
+          allOf:
+            - $ref: '#/components/schemas/OrderStatusReason'
+          nullable: true
+          readOnly: true
+          description: |
+            Why the order was cancelled (added in MO-028). null unless
+            `status` is `cancelled`, and null for orders cancelled before
+            MO-028. Always sent (as null when empty).
+          example: null
+        statusNote:
+          type: string
+          nullable: true
+          readOnly: true
+          maxLength: 200
+          description: |
+            Free-text note staff added when cancelling (added in MO-028).
+            null unless `status` is `cancelled` and a note was given.
+          example: null
+        customerFirstName:
+          type: string
+          nullable: true
+          readOnly: true
+          description: |
+            The customer's first name, read from `customers.first_name` at
+            request time (added in MO-028). null if the customer blocked
+            sharing with this business or has no name; the UI shows "Guest".
+            See "Customer name on orders".
+          example: "Maya"
         subtotalMinorUnits:
           type: integer
           description: Subtotal in minor currency units (cents for USD)
@@ -1553,15 +1842,51 @@ components:
 
     UpdateOrderStatusRequest:
       type: object
-      description: Request to update order status (business use)
+      description: |
+        Request to update order status (business use). See "Order Lifecycle"
+        for allowed transitions and "Reasons and notes" for the reason rules.
       properties:
         status:
           type: string
           enum: [confirmed, preparing, ready, completed, cancelled]
           description: New status (cannot transition back to pending)
           example: "confirmed"
+        reason:
+          allOf:
+            - $ref: '#/components/schemas/OrderStatusReason'
+          description: |
+            Required when `status` is `cancelled` (added in MO-028; for one
+            release a missing reason on cancel defaults to `other`, see
+            "Rollout"). Optional and not stored for other statuses.
+            `no_response` is system-only and rejected with 400 INVALID_REASON.
+          example: "item_unavailable"
+        note:
+          type: string
+          maxLength: 200
+          description: |
+            Optional free text, at most 200 characters after trimming (added
+            in MO-028). Required when `reason` is `other` (422 NOTE_REQUIRED).
+            Over 200 characters → 400 NOTE_TOO_LONG.
+          example: "Out of oat milk"
       required:
         - status
+
+    OrderStatusReason:
+      type: string
+      description: |
+        Why an order was cancelled/declined (added in MO-028). See the reason
+        table in "Reasons and notes". `no_response` is set only by the
+        server's pending-timeout job; `customer_request` is also set by the
+        customer cancel endpoint.
+      enum:
+        - item_unavailable
+        - too_busy
+        - closing_soon
+        - kitchen_issue
+        - customer_request
+        - no_response
+        - other
+      example: "item_unavailable"
 
     # ===========================================================================
     # SSE Event Models
@@ -2140,6 +2465,12 @@ paths:
 
         Checks run in a fixed order; see "Check order on POST /orders",
         "Error codes", and "Rollout and deprecation" in the API description.
+
+        MO-028: the new order's `status` is `pending`, or `confirmed` when
+        the location has `autoAcceptOrders: true` (see "Auto-accept"). After
+        the order is saved, the server sends the staff push (`new_order` or
+        `new_order_auto_accepted`) and, for auto-accepted orders, the
+        customer's `order_accepted` push. Pushes never affect the response.
       tags:
         - Customer - Orders
       requestBody:
@@ -2193,6 +2524,9 @@ paths:
                 locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
                 orderType: "asap"
                 status: "pending"
+                statusReason: null
+                statusNote: null
+                customerFirstName: "Maya"
                 estimatedReadyAt: "2026-12-05T18:14:00Z"
                 subtotalMinorUnits: 2650
                 taxMinorUnits: 100
@@ -2425,6 +2759,14 @@ paths:
       description: |
         Cancels an order. Only allowed when status is pending or confirmed.
         If payment was captured, a refund will be initiated.
+
+        MO-028: takes no body. The order is saved with
+        `statusReason: customer_request` and `statusNote: null`. Other
+        statuses still return **400** (unchanged), now with
+        `code: INVALID_TRANSITION` and `currentStatus`. Cancelling an
+        already-cancelled order returns 400 as well (this endpoint is not
+        idempotent, unlike `PUT /order/{orderId}/status`). The customer
+        does not get a push for their own cancel.
       tags:
         - Customer - Orders
       parameters:
@@ -2448,6 +2790,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+              example:
+                error: "Cannot cancel order with status: preparing"
+                code: "INVALID_TRANSITION"
+                currentStatus: "preparing"
         '404':
           description: Order not found
           content:
@@ -2508,9 +2854,25 @@ paths:
     put:
       summary: Update order status (business)
       description: |
-        Updates the order status. Used by the business to move orders through
-        the lifecycle (pending → confirmed → preparing → ready → completed).
-        Business can also cancel orders at any status except completed.
+        Moves an order through the lifecycle. Used by the staff app and the
+        kiosk. MO-028 adds transition rules, reasons, and notes; see
+        "Order Lifecycle (state machine, MO-028)" in the API description for
+        the full table, reason codes, rollout note, and check order.
+
+        - Allowed: `pending→confirmed|cancelled`, `confirmed→preparing|ready|cancelled`,
+          `preparing→ready|cancelled`, `ready→completed|cancelled`.
+        - Same status as now → 200, order unchanged (idempotent).
+        - Anything else → 409 `INVALID_TRANSITION` with `currentStatus`.
+        - `reason` is required for `cancelled` (this release: defaults to
+          `other` with a `Deprecation: true` header; next release: 422
+          `REASON_REQUIRED`).
+        - Cancelling a captured payment refunds it in full. If the refund
+          fails, the status is not changed (500).
+        - On a real change: SSE `order_updated` is broadcast and a push is
+          sent (contracts/push-notifications.yaml) for `confirmed`, `ready`,
+          and `cancelled`.
+
+        **Not authenticated yet** — see "Before production: authentication".
       tags:
         - Business - Orders
       parameters:
@@ -2527,27 +2889,166 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/UpdateOrderStatusRequest'
+            examples:
+              accept:
+                summary: Accept a pending order
+                value:
+                  status: "confirmed"
+              ready:
+                summary: Mark ready (reason optional, not stored)
+                value:
+                  status: "ready"
+              decline:
+                summary: Decline a pending order (item out of stock)
+                value:
+                  status: "cancelled"
+                  reason: "item_unavailable"
+                  note: "Out of oat milk"
+              cancelOther:
+                summary: Cancel with reason other (note required)
+                value:
+                  status: "cancelled"
+                  reason: "other"
+                  note: "Power outage, closing for the day"
+              legacyCancel:
+                summary: Deprecated - cancel without reason (defaults to other this release)
+                value:
+                  status: "cancelled"
       responses:
         '200':
-          description: Order status updated
+          description: |
+            Order status updated, or unchanged because it already had this
+            status (idempotent re-send).
+          headers:
+            Deprecation:
+              description: |
+                `true` only when a cancel omitted `reason` and the server
+                defaulted it to `other` (one-release fallback).
+              schema:
+                type: string
+                example: "true"
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/OrderWithItems'
+              examples:
+                declined:
+                  summary: Declined pending order, refunded
+                  value:
+                    id: "f1a2b3c4-d5e6-7890-fab1-234567890123"
+                    customerId: "c1d2e3f4-a5b6-7890-cdef-123456789012"
+                    businessId: "b1c2d3e4-f5a6-7890-bcde-f12345678901"
+                    locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+                    orderType: "asap"
+                    status: "cancelled"
+                    statusReason: "item_unavailable"
+                    statusNote: "Out of oat milk"
+                    customerFirstName: "Maya"
+                    estimatedReadyAt: "2026-12-05T18:14:00Z"
+                    subtotalMinorUnits: 2650
+                    taxMinorUnits: 100
+                    taxBreakdown: []
+                    taxProvider: "manual"
+                    feesMinorUnits: 0
+                    tipMinorUnits: 398
+                    totalMinorUnits: 3148
+                    currencyCode: "USD"
+                    paymentProvider: "stub"
+                    paymentIntentId: "pi_stub_123456789"
+                    paymentStatus: "refunded"
+                    lineItems: []
+                    createdAt: "2026-12-05T18:02:10Z"
+                    updatedAt: "2026-12-05T18:03:40Z"
+                accepted:
+                  summary: Accepted order (guest - customer blocked name sharing)
+                  value:
+                    id: "f1a2b3c4-d5e6-7890-fab1-234567890123"
+                    customerId: "c1d2e3f4-a5b6-7890-cdef-123456789012"
+                    businessId: "b1c2d3e4-f5a6-7890-bcde-f12345678901"
+                    locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+                    orderType: "asap"
+                    status: "confirmed"
+                    statusReason: null
+                    statusNote: null
+                    customerFirstName: null
+                    estimatedReadyAt: "2026-12-05T18:14:00Z"
+                    subtotalMinorUnits: 2650
+                    taxMinorUnits: 100
+                    taxBreakdown: []
+                    taxProvider: "manual"
+                    feesMinorUnits: 0
+                    tipMinorUnits: 398
+                    totalMinorUnits: 3148
+                    currencyCode: "USD"
+                    paymentProvider: "stub"
+                    paymentIntentId: "pi_stub_123456789"
+                    paymentStatus: "captured"
+                    lineItems: []
+                    createdAt: "2026-12-05T18:02:10Z"
+                    updatedAt: "2026-12-05T18:02:55Z"
         '400':
-          description: Invalid status transition
+          description: |
+            Invalid body: `INVALID_REQUEST` (malformed JSON), `INVALID_STATUS`,
+            `INVALID_REASON` (unknown, or `no_response`), `NOTE_TOO_LONG`.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+              examples:
+                invalidStatus:
+                  value:
+                    error: "Invalid status"
+                    code: "INVALID_STATUS"
+                invalidReason:
+                  value:
+                    error: "Invalid reason: no_response"
+                    code: "INVALID_REASON"
+                noteTooLong:
+                  value:
+                    error: "note must be at most 200 characters"
+                    code: "NOTE_TOO_LONG"
         '404':
           description: Order not found
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+              example:
+                error: "Order not found"
+                code: "ORDER_NOT_FOUND"
+        '409':
+          description: |
+            Transition not allowed from the current status. `currentStatus`
+            tells the client what the order is now (e.g. the customer already
+            cancelled, or the timeout job cancelled it).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "Cannot change order from cancelled to confirmed"
+                code: "INVALID_TRANSITION"
+                currentStatus: "cancelled"
+        '422':
+          description: |
+            Cancel rules: `NOTE_REQUIRED` (`reason: other` without a note),
+            `REASON_REQUIRED` (cancel without a reason; **next release only**,
+            this release defaults to `other`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                noteRequired:
+                  value:
+                    error: "note is required when reason is other"
+                    code: "NOTE_REQUIRED"
+                reasonRequired:
+                  value:
+                    error: "reason is required when cancelling an order"
+                    code: "REASON_REQUIRED"
         '500':
-          description: Server error
+          description: Server error (including a failed refund; the status is not changed)
           content:
             application/json:
               schema:
