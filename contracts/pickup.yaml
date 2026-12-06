@@ -1,0 +1,780 @@
+openapi: 3.0.0
+info:
+  title: Artemis Pickup API
+  version: 1.0.0
+  description: |
+    Prep times, location pickup controls (busy mode, pause), the
+    estimated-pickup-time calculation, and scheduled pickup slots.
+
+    Related contracts:
+    - `product-catalog.yaml` — `Item.prepTimeMinutes` (the input to the estimate)
+    - `shop-config.yaml` — `pickupSettings` is included in the bootstrap call
+    - `cart-checkout.yaml` — order creation validates pickup against the rules
+      below and stores `estimatedReadyAt` on asap orders
+
+    ## Checkout options (how the client maps them to orders)
+
+    | Checkout option     | `orderType`   | `requestedPickupTime`                 |
+    |---------------------|---------------|---------------------------------------|
+    | **Standard**        | `asap`        | omitted (server computes the estimate)|
+    | **Schedule ahead**  | `order-ahead` | a slot from `pickup-slots`, required  |
+
+    The `orderType` enum does NOT change. `asap` is no longer only "customer is
+    standing in the shop"; it means "as soon as the shop can make it".
+
+    ## Path style
+
+    Paths use the singular resource names the rest of Artemis already uses
+    (`/location/{id}`, `/cart/{id}`), so the new routes slot into the existing
+    `/api/location/` and `/api/cart/` routers.
+
+    ## Timestamps and time zones
+
+    - Every timestamp in a response is UTC, formatted `YYYY-MM-DDTHH:MM:SSZ`
+      (see `conventions.md`). Clients convert to local time for display.
+    - Requests accept any RFC 3339 timestamp (`Z` or an offset).
+    - Hours, "15-minute boundary", and "day" are always evaluated in the
+      **location's timezone** (`locations.timezone`; UTC if unset or invalid,
+      the same fallback `isOpenNow` uses). This matters for zones whose offset
+      is not a whole hour.
+
+    ## Opening-hours rules (shared by every calculation below)
+
+    - The hours for a local date are that date's `specialHours` entry if one
+      exists, otherwise the weekday's `openingHours` (same as `isOpenNow`).
+    - A range is half-open: the shop is open at `open` and closed at `close`.
+      A range whose `close` <= `open` runs past midnight into the next day.
+    - **No hours configured** (`openingHours` null and no special entry for the
+      date): there is no hours constraint at all. The location is never
+      `closed` or `closing_soon`, and every 15-minute slot in the day is valid.
+      This keeps locations that never set hours working exactly as today.
+
+    ## Pickup estimate algorithm
+
+    A pure function of (cart lines, item prep times, pickup settings, opening
+    hours, now). MO-010 builds it; Apollo never re-implements it.
+
+    ### Constants (keep these in ONE place in Go, e.g. a single `const` block)
+
+    | Name                         | Value | Meaning                                      |
+    |------------------------------|-------|----------------------------------------------|
+    | `DefaultPrepMinutes`         | 15    | Item prep time when none is set              |
+    | `VolumeMinutesPerExtraUnit`  | 2     | Extra minutes per unit beyond the first      |
+    | `VolumeCapMinutes`           | 20    | Max total volume minutes                     |
+    | `ReadyRoundingMinutes`       | 5     | `estimatedReadyAt` rounds up to this         |
+    | `ReadyRangeWidthMinutes`     | 10    | `rangeHighAt` = `rangeLowAt` + this          |
+    | `SlotMinutes`                | 15    | Scheduled pickup slot size                   |
+    | `MaxScheduleAheadDays`       | 7     | Furthest a scheduled pickup can be           |
+
+    ### Steps
+
+    Only lines with `isAvailable == true` count (the same lines that count
+    toward `subtotalMinorUnits`).
+
+    ```
+    base       = max(item.prepTimeMinutes over lines)            // longest item drives the order
+    volume     = min(2 × (totalQuantity − 1), 20)                // extra units add marginal time
+    prep       = base + volume                                   // -> estimatedPrepMinutes
+    buffer     = busyModeEnabled ? busyBufferMinutes : 0         // -> busyBufferMinutes (response)
+    ready      = ceil5(now + prep + buffer)                      // -> estimatedReadyAt
+    range      = [ready, ready + 10 min]                         // -> rangeLowAt / rangeHighAt
+    ```
+
+    `totalQuantity` is the sum of `quantity` over the counted lines.
+    `ceil5` rounds up to the next 5-minute mark (seconds count: 12:40:00 stays
+    12:40, 12:40:01 becomes 12:45). A queue-load term (active orders) is out of
+    scope for now.
+
+    ### Standard availability
+
+    Checked in this order; the first match wins:
+
+    1. `paused`: `pickupPausedUntil` is set and later than now.
+    2. `closed`: hours are configured and the location is not open now.
+    3. `closing_soon`: hours are configured and `estimatedReadyAt` is not
+       strictly before the `close` of the range that is open now.
+
+    If none match, `standardAvailable = true` and `unavailableReason = null`.
+
+    ### Earliest scheduled slot
+
+    ```
+    candidate = estimatedReadyAt
+    if paused: candidate = max(candidate, pickupPausedUntil)
+
+    // Walk the open ranges in time order, starting with the range open now
+    // (if any) and only considering ranges whose close is after candidate.
+    for each open range R:
+        start = candidate
+        if R.open > now:                                // R hasn't opened yet:
+            start = max(start, R.open + prep)           // kitchen can't start before opening;
+                                                        // busy buffer is not carried forward
+        slot = ceil15(start)                            // 15-min boundary, location tz
+        if slot > now + 7 days: return null             // nothing bookable
+        if R.open <= slot < R.close: return slot        // found it
+        // otherwise the slot spilled past R.close: try the next range
+
+    return null                                         // no range in the window qualifies
+    ```
+
+    Notes:
+
+    - The `R.open + prep` term applies to **every** range that opens after
+      `now`, including today's range when the shop is closed now and opens
+      soon. It does not apply to the range that is open now (the kitchen is
+      already running).
+    - The range is chosen by the slot, not by `candidate`: if `ceil15(start)`
+      lands at or after `R.close`, R is skipped even when `candidate` was
+      inside it.
+    - "Inside opening hours" is the same half-open rule as above:
+      `R.open <= slot < R.close`, with overnight ranges running past midnight.
+    - Locations with no hours configured have no ranges to walk:
+      `earliestScheduledSlot = ceil15(candidate)` (still null if past 7 days).
+
+    ### Worked example
+
+    Location in `America/Los_Angeles` (PST, UTC−8), open 07:00–17:00 today.
+    Now is **12:21:00 local** (`2026-12-05T20:21:00Z`). Cart:
+
+    | Line     | prepTimeMinutes | quantity |
+    |----------|-----------------|----------|
+    | Latte    | 5               | 2        |
+    | Sandwich | 15              | 1        |
+
+    ```
+    base          = max(5, 15)              = 15
+    totalQuantity = 2 + 1                   = 3
+    volume        = min(2 × (3 − 1), 20)    = 4
+    prep          = 15 + 4                  = 19
+    ```
+
+    **Busy mode off** (buffer 0):
+
+    ```
+    ready     = ceil5(12:21:00 + 19m)  = ceil5(12:40:00) = 12:40   (already on a 5-min mark)
+    range     = 12:40 – 12:50                                       "Ready 12:40–12:50"
+    earliest  = ceil15(12:40)          = 12:45
+    standardAvailable = true
+    ```
+
+    **Busy mode on, buffer 10:**
+
+    ```
+    ready     = ceil5(12:21:00 + 19m + 10m) = ceil5(12:50:00) = 12:50
+    range     = 12:50 – 13:00
+    earliest  = ceil15(12:50)                = 13:00
+    ```
+
+    **Same busy cart, but the shop closes at 12:45 today** (and opens 07:00
+    tomorrow): `ready` 12:50 is not before 12:45, so
+    `standardAvailable = false`, `unavailableReason = closing_soon`. 13:00 is
+    outside hours, so the earliest slot rolls to tomorrow:
+    `ceil15(07:00 + 19m) = 07:30` local = `2026-12-06T15:30:00Z`.
+
+    **Paused until 13:10 local:** `unavailableReason = paused`,
+    `earliestScheduledSlot = ceil15(max(12:40, 13:10)) = 13:15`.
+
+    **Closed now, opens soon** (busy mode off): same cart, but now is
+    **06:50 local** (`2026-12-05T14:50:00Z`) and the shop opens at 07:00 today.
+
+    ```
+    ready     = ceil5(06:50 + 19m) = ceil5(07:09) = 07:10
+    standardAvailable = false, unavailableReason = closed
+    R         = today 07:00–17:00, and R.open (07:00) > now (06:50), so
+    start     = max(07:10, 07:00 + 19m)  = max(07:10, 07:19) = 07:19
+    earliest  = ceil15(07:19)            = 07:30   (inside R)  = 2026-12-05T15:30:00Z
+    ```
+
+    Without the `R.open + prep` term this would wrongly give
+    `ceil15(07:10) = 07:15`, which the kitchen can't make: it only starts at
+    07:00, so 19 minutes of prep finishes at 07:19 at the earliest.
+
+    ## Error responses
+
+    Errors keep the standard `{"error": "..."}` shape. Pickup errors add a
+    machine-readable `code`. The two `POST /orders` errors also carry
+    `reason`, `pickupPausedUntil`, and `earliestScheduledSlot` (see the `Error`
+    schema in cart-checkout.yaml); the endpoints in this file never do.
+    Clients that only read `error` keep working.
+
+    | Status | `code`                 | When                                              |
+    |--------|------------------------|---------------------------------------------------|
+    | 400    | —                      | Malformed body/query, out-of-range settings       |
+    | 400    | `CART_EMPTY`           | Estimate asked for a cart with no available lines |
+    | 404    | —                      | Location or cart not found                        |
+    | 409    | `PICKUP_UNAVAILABLE`   | `POST /orders` asap while paused/closed/closing soon (cart-checkout.yaml) |
+    | 422    | `INVALID_PICKUP_TIME`  | `POST /orders` order-ahead with a bad slot (cart-checkout.yaml) |
+
+    ## Migration notes
+
+    ### items
+    - `prep_time_minutes` INTEGER NOT NULL DEFAULT 15, CHECK 1–240.
+      Existing rows get 15.
+
+    ### locations
+    - `busy_mode_enabled` BOOLEAN NOT NULL DEFAULT false
+    - `busy_buffer_minutes` INTEGER NOT NULL DEFAULT 10, CHECK 0–60 and a
+      multiple of 5 (10 so that turning busy mode on does something by default)
+    - `pickup_paused_until` TIMESTAMP NULL (UTC)
+
+    ### orders
+    - `estimated_ready_at` TIMESTAMP NULL (UTC). Set for asap orders at
+      creation, null for order-ahead and for orders created before this change.
+
+servers:
+  - url: /api
+    description: Default API base path (configurable via API_BASE_PATH env var)
+
+paths:
+  # ===========================================================================
+  # Location pickup settings (owner / kiosk)
+  # ===========================================================================
+
+  /location/{locationId}/pickup-settings:
+    parameters:
+      - $ref: '#/components/parameters/LocationId'
+    get:
+      summary: Get pickup settings for a location
+      description: |
+        Returns busy mode, busy buffer, and pause state. A location that has
+        never saved settings returns the defaults
+        (`busyModeEnabled: false`, `busyBufferMinutes: 10`, `pickupPausedUntil: null`).
+      operationId: getPickupSettings
+      tags: [Business - Pickup]
+      responses:
+        '200':
+          description: Pickup settings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PickupSettings'
+              examples:
+                default:
+                  summary: Never configured
+                  value:
+                    locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+                    busyModeEnabled: false
+                    busyBufferMinutes: 10
+                    pickupPausedUntil: null
+                    isPaused: false
+                busyAndPaused:
+                  summary: Busy mode on, paused for 30 minutes
+                  value:
+                    locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+                    busyModeEnabled: true
+                    busyBufferMinutes: 15
+                    pickupPausedUntil: "2026-12-05T20:51:00Z"
+                    isPaused: true
+        '404':
+          description: Location not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "Location not found"
+        '500':
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    put:
+      summary: Replace pickup settings for a location
+      description: |
+        Full replace: all three fields are required (send `null` for
+        `pickupPausedUntil` to resume). Matches the PUT style used elsewhere
+        in Artemis.
+
+        - To pause: set `pickupPausedUntil` to a future time.
+        - To resume early: set it to `null`.
+        - A past time is accepted and stored, but means "not paused"
+          (`isPaused` comes back `false`). This means a pause simply expires
+          without a background job.
+      operationId: updatePickupSettings
+      tags: [Business - Pickup]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdatePickupSettingsRequest'
+            examples:
+              busyOn:
+                summary: Turn busy mode on with a 15-minute buffer
+                value:
+                  busyModeEnabled: true
+                  busyBufferMinutes: 15
+                  pickupPausedUntil: null
+              pause:
+                summary: Pause pickup until 12:51 PST
+                value:
+                  busyModeEnabled: false
+                  busyBufferMinutes: 10
+                  pickupPausedUntil: "2026-12-05T12:51:00-08:00"
+      responses:
+        '200':
+          description: Updated settings (same shape as GET)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PickupSettings'
+        '400':
+          description: |
+            Invalid body. Examples: a field is missing, `busyBufferMinutes` is
+            outside 0–60 or not a multiple of 5, or `pickupPausedUntil` is not
+            RFC 3339.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "busyBufferMinutes must be between 0 and 60 in steps of 5"
+        '404':
+          description: Location not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  # ===========================================================================
+  # Pickup estimate (customer)
+  # ===========================================================================
+
+  /cart/{cartId}/pickup-estimate:
+    get:
+      summary: Estimate pickup time for a cart at a location
+      description: |
+        Runs the algorithm in the API description above against the cart's
+        available lines and the location's current settings and hours.
+
+        All time fields are always returned, even when
+        `standardAvailable` is false, so the client can still show them next
+        to the "Schedule ahead" option. `earliestScheduledSlot` is null only
+        when nothing is bookable in the next 7 days.
+
+        Read-only and cheap. Call it when checkout opens and again when the
+        cart changes. Don't cache it for more than a minute.
+      operationId: getPickupEstimate
+      tags: [Customer - Pickup]
+      parameters:
+        - name: cartId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        - name: locationId
+          in: query
+          required: true
+          description: Location the customer will pick up from (must belong to the cart's business)
+          schema:
+            type: string
+            format: uuid
+          example: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+      responses:
+        '200':
+          description: Pickup estimate
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PickupEstimate'
+              examples:
+                standard:
+                  summary: Worked example, busy mode off
+                  value:
+                    estimatedPrepMinutes: 19
+                    busyBufferMinutes: 0
+                    estimatedReadyAt: "2026-12-05T20:40:00Z"
+                    rangeLowAt: "2026-12-05T20:40:00Z"
+                    rangeHighAt: "2026-12-05T20:50:00Z"
+                    standardAvailable: true
+                    unavailableReason: null
+                    pickupPausedUntil: null
+                    earliestScheduledSlot: "2026-12-05T20:45:00Z"
+                busy:
+                  summary: Worked example, busy mode on (buffer 10)
+                  value:
+                    estimatedPrepMinutes: 19
+                    busyBufferMinutes: 10
+                    estimatedReadyAt: "2026-12-05T20:50:00Z"
+                    rangeLowAt: "2026-12-05T20:50:00Z"
+                    rangeHighAt: "2026-12-05T21:00:00Z"
+                    standardAvailable: true
+                    unavailableReason: null
+                    pickupPausedUntil: null
+                    earliestScheduledSlot: "2026-12-05T21:00:00Z"
+                paused:
+                  summary: Paused until 13:10 PST
+                  value:
+                    estimatedPrepMinutes: 19
+                    busyBufferMinutes: 0
+                    estimatedReadyAt: "2026-12-05T20:40:00Z"
+                    rangeLowAt: "2026-12-05T20:40:00Z"
+                    rangeHighAt: "2026-12-05T20:50:00Z"
+                    standardAvailable: false
+                    unavailableReason: paused
+                    pickupPausedUntil: "2026-12-05T21:10:00Z"
+                    earliestScheduledSlot: "2026-12-05T21:15:00Z"
+                closingSoon:
+                  summary: Closes 12:45 PST, busy cart ready 12:50
+                  value:
+                    estimatedPrepMinutes: 19
+                    busyBufferMinutes: 10
+                    estimatedReadyAt: "2026-12-05T20:50:00Z"
+                    rangeLowAt: "2026-12-05T20:50:00Z"
+                    rangeHighAt: "2026-12-05T21:00:00Z"
+                    standardAvailable: false
+                    unavailableReason: closing_soon
+                    pickupPausedUntil: null
+                    earliestScheduledSlot: "2026-12-06T15:30:00Z"
+                closedOpensSoon:
+                  summary: Closed now (06:50 PST), opens 07:00, busy mode off
+                  value:
+                    estimatedPrepMinutes: 19
+                    busyBufferMinutes: 0
+                    estimatedReadyAt: "2026-12-05T15:10:00Z"
+                    rangeLowAt: "2026-12-05T15:10:00Z"
+                    rangeHighAt: "2026-12-05T15:20:00Z"
+                    standardAvailable: false
+                    unavailableReason: closed
+                    pickupPausedUntil: null
+                    earliestScheduledSlot: "2026-12-05T15:30:00Z"
+        '400':
+          description: |
+            `locationId` missing or not a UUID (no `code`), or the cart has no
+            available lines (`code: CART_EMPTY`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                missingLocation:
+                  value:
+                    error: "locationId is required"
+                empty:
+                  value:
+                    error: "Cart has no available items"
+                    code: CART_EMPTY
+        '404':
+          description: |
+            Cart not found, location not found, or the location does not
+            belong to the cart's business.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  # ===========================================================================
+  # Pickup slots (optional helper, customer)
+  # ===========================================================================
+
+  /location/{locationId}/pickup-slots:
+    parameters:
+      - $ref: '#/components/parameters/LocationId'
+    get:
+      summary: List valid scheduled pickup slots for one day
+      description: |
+        Returns every 15-minute slot on `date` (location's local date) that
+        `POST /orders` would accept for an `order-ahead` order. Saves the
+        client from copying the hours logic.
+
+        A slot is listed when it is:
+        - on a 15-minute boundary in the location's timezone
+        - inside opening hours for that date (special hours apply)
+        - at or after the earliest scheduled slot (computed with the
+          "Earliest scheduled slot" algorithm, so on a day the shop has not
+          opened yet the first slot is at least `open + prep` rounded up to 15)
+        - at most 7 days from now
+
+        With `cartId`, "earliest" is that cart's `earliestScheduledSlot`.
+        Without it, the server uses a single item at `DefaultPrepMinutes`
+        (15) plus the busy buffer, so the list may include a few slots the
+        real cart cannot make. Pass `cartId` at checkout.
+
+        A closed day, a day past the 7-day window, or a day in the past gives
+        `slots: []` (200, not an error).
+      operationId: getPickupSlots
+      tags: [Customer - Pickup]
+      parameters:
+        - name: date
+          in: query
+          required: false
+          description: Local date (YYYY-MM-DD) in the location's timezone. Defaults to today there.
+          schema:
+            type: string
+            format: date
+          example: "2026-12-05"
+        - name: cartId
+          in: query
+          required: false
+          description: Cart whose prep time sets the earliest slot
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Valid slots, ascending
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PickupSlots'
+              example:
+                locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+                date: "2026-12-05"
+                timezone: "America/Los_Angeles"
+                slotMinutes: 15
+                slots:
+                  - "2026-12-05T20:45:00Z"
+                  - "2026-12-05T21:00:00Z"
+                  - "2026-12-05T21:15:00Z"
+                  - "2026-12-06T00:45:00Z"
+        '400':
+          description: |
+            `date` is not YYYY-MM-DD, or `cartId` has no available lines
+            (`code: CART_EMPTY`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "date must be YYYY-MM-DD"
+        '404':
+          description: Location or cart not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Optional for now, reserved for future use (same as other contracts).
+
+  parameters:
+    LocationId:
+      name: locationId
+      in: path
+      required: true
+      description: UUID of the location
+      schema:
+        type: string
+        format: uuid
+      example: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+
+  schemas:
+    PickupSettings:
+      type: object
+      description: |
+        Location-level pickup controls. Also embedded in the `shop-config`
+        response as `pickupSettings`.
+      required:
+        - locationId
+        - busyModeEnabled
+        - busyBufferMinutes
+        - pickupPausedUntil
+        - isPaused
+      properties:
+        locationId:
+          type: string
+          format: uuid
+          readOnly: true
+          example: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+        busyModeEnabled:
+          type: boolean
+          description: When true, `busyBufferMinutes` is added to every pickup estimate
+          example: false
+        busyBufferMinutes:
+          type: integer
+          minimum: 0
+          maximum: 60
+          multipleOf: 5
+          description: |
+            Extra minutes added to estimates while busy mode is on. Kept when
+            busy mode is off, so turning it back on restores the last value.
+          example: 10
+        pickupPausedUntil:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            Standard (asap) pickup is paused until this time. Null = not
+            paused. A time in the past = not paused. Returned as stored.
+          example: null
+        isPaused:
+          type: boolean
+          readOnly: true
+          description: |
+            Computed: `pickupPausedUntil != null && pickupPausedUntil > now`.
+            Clients should use this instead of comparing against the device clock.
+          example: false
+
+    UpdatePickupSettingsRequest:
+      type: object
+      required:
+        - busyModeEnabled
+        - busyBufferMinutes
+        - pickupPausedUntil
+      properties:
+        busyModeEnabled:
+          type: boolean
+        busyBufferMinutes:
+          type: integer
+          minimum: 0
+          maximum: 60
+          multipleOf: 5
+        pickupPausedUntil:
+          type: string
+          format: date-time
+          nullable: true
+          description: RFC 3339. Null to resume.
+
+    PickupEstimate:
+      type: object
+      description: Result of the pickup estimate algorithm for one cart at one location.
+      required:
+        - estimatedPrepMinutes
+        - busyBufferMinutes
+        - estimatedReadyAt
+        - rangeLowAt
+        - rangeHighAt
+        - standardAvailable
+        - unavailableReason
+        - pickupPausedUntil
+        - earliestScheduledSlot
+      properties:
+        estimatedPrepMinutes:
+          type: integer
+          minimum: 1
+          description: "`prep` = base + volume (no busy buffer)"
+          example: 19
+        busyBufferMinutes:
+          type: integer
+          minimum: 0
+          description: Buffer actually applied (0 when busy mode is off)
+          example: 0
+        estimatedReadyAt:
+          type: string
+          format: date-time
+          description: now + prep + buffer, rounded up to the next 5 minutes
+          example: "2026-12-05T20:40:00Z"
+        rangeLowAt:
+          type: string
+          format: date-time
+          description: Start of the display range. Equals `estimatedReadyAt`.
+          example: "2026-12-05T20:40:00Z"
+        rangeHighAt:
+          type: string
+          format: date-time
+          description: End of the display range. `estimatedReadyAt` + 10 minutes.
+          example: "2026-12-05T20:50:00Z"
+        standardAvailable:
+          type: boolean
+          description: Whether a Standard (asap) order would be accepted right now
+          example: true
+        unavailableReason:
+          type: string
+          nullable: true
+          enum: [paused, closed, closing_soon, null]
+          description: |
+            Null when `standardAvailable` is true. Precedence:
+            paused > closed > closing_soon.
+            - `paused`: the owner paused pickup (see `pickupPausedUntil`)
+            - `closed`: the location is outside opening hours now
+            - `closing_soon`: open now, but the order would not be ready
+              before closing
+          example: null
+        pickupPausedUntil:
+          type: string
+          format: date-time
+          nullable: true
+          description: Set only when the location is currently paused (null otherwise)
+          example: null
+        earliestScheduledSlot:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            First 15-minute slot (location tz) at or after `estimatedReadyAt`,
+            after any pause, and inside an open range R. If R opens after now,
+            the slot is also at or after `R.open + estimatedPrepMinutes` (the
+            kitchen can't start before opening). See "Earliest scheduled slot"
+            in the API description. Null if none in the next 7 days.
+          example: "2026-12-05T20:45:00Z"
+
+    PickupSlots:
+      type: object
+      required: [locationId, date, timezone, slotMinutes, slots]
+      properties:
+        locationId:
+          type: string
+          format: uuid
+        date:
+          type: string
+          format: date
+          description: The local date these slots belong to
+          example: "2026-12-05"
+        timezone:
+          type: string
+          description: IANA timezone used for the calculation ("UTC" if the location has none)
+          example: "America/Los_Angeles"
+        slotMinutes:
+          type: integer
+          description: Slot size (currently always 15)
+          example: 15
+        slots:
+          type: array
+          description: |
+            Valid pickup times, ascending, UTC. Overnight ranges mean a
+            local date's slots can fall on the next UTC date.
+          items:
+            type: string
+            format: date-time
+
+    Error:
+      type: object
+      description: |
+        Standard Artemis error returned by the pickup endpoints in this file
+        (`pickup-settings`, `pickup-estimate`, `pickup-slots`): `error`, plus
+        `code` for `CART_EMPTY`. These endpoints never return `reason`,
+        `pickupPausedUntil`, or `earliestScheduledSlot` on an error; those
+        context fields only appear on `POST /orders` pickup errors
+        (`PICKUP_UNAVAILABLE` / `INVALID_PICKUP_TIME`), whose shape is the
+        `Error` schema in cart-checkout.yaml.
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          description: Human-readable error message
+          example: "Location not found"
+        code:
+          type: string
+          enum: [CART_EMPTY]
+          description: |
+            Machine-readable error code. Absent for generic errors. The
+            pickup endpoints in this file only ever return `CART_EMPTY`.

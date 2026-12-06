@@ -96,9 +96,30 @@ info:
     - Different modifiers (for example, Large vs Small, or Large vs no
       modifiers) always make a separate line.
 
-    Merging only happens on POST. Using
-    `PUT /cart/{cartId}/line-item/{lineItemId}` to change a line's modifiers
-    so they match another line does NOT combine the two lines.
+    ## Editing Items: Merge on Update
+
+    `PUT /cart/{cartId}/line-item/{lineItemId}` also merges lines that an edit
+    makes identical, so a cart never holds two rows for the same thing:
+
+    - If the request changes the line's modifier set (compared the same way as
+      above: order-insensitive, duplicates once) and ANOTHER line in the cart now
+      has the same `itemId` and modifier set, the two lines are combined. The
+      other (existing) line survives. Its quantity becomes its own quantity
+      plus the edited line's new `quantity`. The edited line and its modifiers
+      are deleted.
+    - The response is **200 OK** with the **surviving** line. Its `id` is
+      different from the `lineItemId` in the path, and `mergedIntoLineItemId`
+      is set to the survivor's `id`. Clients should refresh the cart when they
+      see this field.
+    - Quantity-only edits never merge. An edit counts as quantity-only when
+      `modifiers` is omitted (or `null`), or when it holds the line's current
+      modifier set. An omitted `modifiers` keeps the line's current modifiers.
+      To clear all modifiers, send `"modifiers": []`.
+    - Otherwise the line is updated in place: same `id`, and
+      `mergedIntoLineItemId` is absent.
+
+    The lookup and all writes happen in one transaction, so an error never
+    leaves a half-merged cart.
 
     ## Checkout Price Quote (tax, fees, tips)
 
@@ -262,8 +283,42 @@ info:
     | orders | 409 | `QUOTE_STALE` | Expired/unknown quote, different location, or cart changed. Re-quote |
     | orders | 409 | `QUOTE_ALREADY_USED` | An order was already placed with this quote (double submit) |
     | orders | 409 | `CART_HAS_UNAVAILABLE_ITEMS` | Same as quote (fallback path only) |
+    | orders | 409 | `PICKUP_UNAVAILABLE` | Standard (asap) pickup not available now (`reason`: paused / closed / closing_soon). Offer Schedule ahead from `earliestScheduledSlot` (MO-009) |
     | orders | 422 | `CART_EMPTY` | Cart has no line items |
+    | orders | 422 | `INVALID_PICKUP_TIME` | Order-ahead `requestedPickupTime` is not a valid slot; `reason` says which rule failed. Offer `earliestScheduledSlot` (MO-009) |
+    | orders | 400 | _(none)_ | Missing or non-RFC 3339 `requestedPickupTime` on order-ahead (unchanged, MO-009) |
     | orders | 502 | `TAX_UNAVAILABLE` | Fallback path only: tax provider failed |
+
+    **Note on `CART_EMPTY`:** `GET /cart/{cartId}/pickup-estimate`
+    (contracts/pickup.yaml, MO-009) returns the same code as **400**, not
+    422. Alignment is pending a decision; until then clients should branch on
+    `code`, not on the status.
+
+    ### Check order on POST /orders
+
+    `POST /orders` has request, quote, and pickup checks. The server runs them
+    in this order and returns the **first** failure, so every implementation
+    (Artemis and clients) sees the same error for the same request:
+
+    1. **Request shape** → 400: malformed JSON or missing fields
+       (`INVALID_REQUEST`), bad `requestedPickupTime` format (no code),
+       `TIP_INVALID` when the tip is negative or not an integer.
+    2. **Cart** → 404 `CART_NOT_FOUND`, then 422 `CART_EMPTY`.
+    3. **Quote** (`QUOTE_*`): `QUOTE_REQUIRED` (after the fallback period),
+       `QUOTE_CART_MISMATCH`, `QUOTE_STALE`, `QUOTE_ALREADY_USED`. On the
+       deprecated no-quote path this step is instead the tax calculation:
+       `CART_HAS_UNAVAILABLE_ITEMS`, then `TAX_UNAVAILABLE`.
+       Then the tip upper bound (`TIP_INVALID`, 400), which needs the
+       subtotal: max(subtotal, 10000) minor units.
+    4. **Pickup**: `PICKUP_UNAVAILABLE` (asap) or `INVALID_PICKUP_TIME`
+       (order-ahead). These come last because they depend on the current
+       time and on the cart's prep times, which are only trustworthy once the
+       cart has been validated against the quote.
+    5. **Payment**, then the quote is marked used and the cart is cleared.
+
+    Nothing is charged and the quote is not consumed if any step 1-4 fails,
+    so after a pickup error the client can retry with the same `quoteId`
+    (if it hasn't expired) and a different pickup choice.
 
     ### Rollout and deprecation (quoteId optional for one release)
 
@@ -298,8 +353,54 @@ info:
 
     ## Order Types
 
-    - **order-ahead**: Customer places order in advance with a requested pickup time
-    - **asap**: Customer is at the business and wants immediate fulfillment
+    - **asap** ("Standard" in checkout): make it as soon as possible. The
+      customer may be in the shop or on the way. The server computes and
+      stores `estimatedReadyAt`.
+    - **order-ahead** ("Schedule ahead" in checkout): pick up at a chosen
+      15-minute slot given in `requestedPickupTime`.
+
+    The enum is unchanged; only the meaning of `asap` widened.
+
+    ## Pickup Validation on Create Order
+
+    `POST /orders` checks the pickup choice against the location's pickup
+    settings and hours. The rules and algorithm live in `contracts/pickup.yaml`;
+    this is the summary.
+
+    **asap**
+    - Rejected with **409**, `code: PICKUP_UNAVAILABLE`, when
+      `GET /cart/{cartId}/pickup-estimate` would say `standardAvailable: false`:
+      `reason` is `paused`, `closed`, or `closing_soon`.
+    - On success, the order stores `estimatedReadyAt`, computed by the same
+      algorithm at the moment the order is created.
+    - `requestedPickupTime` is ignored for asap.
+
+    **order-ahead** — `requestedPickupTime` must be:
+    1. on a 15-minute boundary in the location's timezone (seconds = 0)
+       → reason `not_on_slot_boundary`
+    2. at or after the cart's `earliestScheduledSlot` (this also covers
+       "in the past" and "during a pause") → reason `before_earliest_slot`
+    3. inside opening hours (special hours apply) → reason `outside_opening_hours`
+    4. at most 7 days from now → reason `too_far_ahead`
+
+    Failures return **422**, `code: INVALID_PICKUP_TIME`, with the first failed
+    `reason` and the current `earliestScheduledSlot` so the client can offer it.
+    A missing or non-RFC 3339 `requestedPickupTime` is still **400** (as today).
+
+    Locations with no opening hours configured skip every hours check
+    (never `closed`/`closing_soon`, no `outside_opening_hours`).
+
+    ### Backwards compatibility
+
+    - MO-009 adds no new request fields (`requestedPickupTime` already
+      existed). MO-017 adds `quoteId` and `tipMinorUnits`; see "Rollout and
+      deprecation" above.
+    - `estimatedReadyAt` is a new, nullable response field (null for
+      order-ahead and for orders created before this change).
+    - Behaviour change: an order-ahead time that is not on a 15-minute slot,
+      or a free-form time outside hours, used to be accepted and is now 422.
+      Clients should pick times from `GET /location/{id}/pickup-slots` (or
+      round to the slot grid) before this ships.
 
     ## Order Lifecycle
 
@@ -401,6 +502,7 @@ info:
     - `location_id` (UUID, foreign key to locations table)
     - `order_type` (enum: order-ahead, asap)
     - `requested_pickup_time` (timestamp, nullable - only for order-ahead)
+    - `estimated_ready_at` (timestamp, nullable - set for asap orders at creation)
     - `status` (enum: pending, confirmed, preparing, ready, completed, cancelled)
     - `subtotal_minor_units` (integer)
     - `tax_minor_units` (integer)
@@ -483,6 +585,16 @@ components:
   schemas:
     Error:
       type: object
+      description: |
+        Standard Artemis error: `{"error": "..."}`. Quote and order-creation
+        errors add a machine-readable `code`:
+        - Quote / checkout errors (MO-017) from `POST /carts/{cartId}/quote`
+          and `POST /orders`: `code` only (409 CART_HAS_UNAVAILABLE_ITEMS
+          also adds `unavailableLineItemIds`; see UnavailableItemsError).
+        - Pickup errors (MO-009) from `POST /orders`: `code` plus `reason`,
+          `pickupPausedUntil`, and `earliestScheduledSlot`.
+        All extra fields are optional. Clients that only read `error` keep
+        working.
       properties:
         error:
           type: string
@@ -490,11 +602,13 @@ components:
         code:
           type: string
           description: |
-            Machine-readable error code (added in MO-017). Sent by the quote
-            and order-creation endpoints; other endpoints may omit it. Clients
-            should branch on `code`, not on the `error` text. See "Error codes"
-            in the API description for the full list.
+            Machine-readable error code. Sent by the quote and order-creation
+            endpoints (quote/tip errors added in MO-017, pickup errors added in
+            MO-009); absent for generic errors and on endpoints that don't send
+            it. Clients should branch on `code`, not on the `error` text. See
+            "Error codes" in the API description for the full list.
           enum:
+            # Quote / checkout (MO-017)
             - INVALID_REQUEST
             - CART_NOT_FOUND
             - LOCATION_NOT_FOUND
@@ -506,7 +620,35 @@ components:
             - QUOTE_CART_MISMATCH
             - QUOTE_STALE
             - QUOTE_ALREADY_USED
+            # Pickup (MO-009)
+            - PICKUP_UNAVAILABLE
+            - INVALID_PICKUP_TIME
           example: "QUOTE_STALE"
+        reason:
+          type: string
+          enum:
+            - paused
+            - closed
+            - closing_soon
+            - not_on_slot_boundary
+            - before_earliest_slot
+            - outside_opening_hours
+            - too_far_ahead
+          description: |
+            Why the pickup was rejected. `PICKUP_UNAVAILABLE` uses
+            paused / closed / closing_soon. `INVALID_PICKUP_TIME` uses the rest.
+        pickupPausedUntil:
+          type: string
+          format: date-time
+          nullable: true
+          description: Present when `reason` is `paused`
+        earliestScheduledSlot:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            Present on both pickup errors: the slot the client can offer
+            instead (null if nothing is bookable in the next 7 days).
       required:
         - error
       example:
@@ -1045,13 +1187,27 @@ components:
         orderType:
           type: string
           enum: [order-ahead, asap]
-          description: Type of order (order-ahead with pickup time, or asap for in-store)
+          description: |
+            `asap` = Standard pickup (as soon as possible).
+            `order-ahead` = Schedule ahead, at `requestedPickupTime`.
           example: "order-ahead"
         requestedPickupTime:
           type: string
           format: date-time
           description: Requested pickup time (only for order-ahead orders)
           example: "2024-11-01T19:30:00Z"
+        estimatedReadyAt:
+          type: string
+          format: date-time
+          nullable: true
+          readOnly: true
+          description: |
+            When an asap order is expected to be ready, computed at order
+            creation with the pickup estimate algorithm (contracts/pickup.yaml)
+            and never recalculated. Null for order-ahead orders (use
+            `requestedPickupTime`) and for orders created before this field
+            existed. The kiosk shows this as the promised time.
+          example: "2026-12-05T20:40:00Z"
         status:
           type: string
           enum: [pending, confirmed, preparing, ready, completed, cancelled]
@@ -1300,11 +1456,32 @@ components:
           minimum: 1
         modifiers:
           type: array
-          description: Updated modifiers for this item
+          description: |
+            Replacement modifiers for this item. Omit (or send null) to keep the
+            line's current modifiers. Send [] to clear them.
           items:
             $ref: '#/components/schemas/SelectedModifier'
       required:
         - quantity
+
+    UpdateLineItemResponse:
+      description: |
+        Response to PUT /cart/{cartId}/line-item/{lineItemId}: a CartLineItem,
+        plus `mergedIntoLineItemId` when the edit merged this line into another.
+      allOf:
+        - $ref: '#/components/schemas/CartLineItem'
+        - type: object
+          properties:
+            mergedIntoLineItemId:
+              type: string
+              format: uuid
+              readOnly: true
+              description: |
+                Present only when the edit made this line identical to another
+                line and the two were merged. Equals `id` (the surviving line).
+                The line at the request's path `lineItemId` was deleted, so
+                clients should refresh the cart.
+              example: "d1e2f3a4-b5c6-7890-def1-234567890123"
 
     CreateOrderRequest:
       type: object
@@ -1323,13 +1500,19 @@ components:
         orderType:
           type: string
           enum: [order-ahead, asap]
-          description: Type of order
+          description: |
+            `asap` for Standard pickup, `order-ahead` for Schedule ahead.
+            See "Pickup Validation on Create Order" above.
           example: "order-ahead"
         requestedPickupTime:
           type: string
           format: date-time
-          description: Requested pickup time (required for order-ahead, omit for asap)
-          example: "2024-11-01T19:30:00Z"
+          description: |
+            Required for order-ahead, ignored for asap. RFC 3339. Must be a
+            valid slot: 15-minute boundary in the location's timezone, at or
+            after `earliestScheduledSlot`, inside opening hours, at most 7
+            days out. Get valid values from `GET /location/{id}/pickup-slots`.
+          example: "2026-12-05T21:00:00Z"
         paymentProvider:
           type: string
           description: Payment provider to use (stub for testing)
@@ -1687,10 +1870,18 @@ paths:
       summary: Update a cart line item
       description: |
         Updates the quantity or modifiers of a line item. `quantity` replaces
-        the old value (it is not added to it). Changing the modifiers so they
-        match another line does NOT combine the two lines; merging only happens
-        on POST /cart/{cartId}/line-items. Returns the fully filled-in
-        CartLineItem.
+        the old value (it is not added to it). If `modifiers` is omitted, the
+        line keeps its current modifiers.
+
+        **Merge rule:** if the new modifier set differs from the line's current
+        one and matches ANOTHER line with the same `itemId`, the two lines are
+        combined. See "Editing Items: Merge on Update". The existing line
+        survives with quantity = its quantity + the new `quantity`, and the
+        edited line is deleted. The response is then the surviving line: its
+        `id` differs from the path `lineItemId`, and `mergedIntoLineItemId` is
+        set. Quantity-only edits never merge.
+
+        Returns the fully filled-in line.
       tags:
         - Customer - Cart
       parameters:
@@ -1716,11 +1907,14 @@ paths:
               $ref: '#/components/schemas/UpdateLineItemRequest'
       responses:
         '200':
-          description: Line item updated
+          description: |
+            Line item updated in place, or merged into another line. When
+            merged, `id` is the surviving line's id and `mergedIntoLineItemId`
+            is set. The line at the path `lineItemId` no longer exists.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CartLineItem'
+                $ref: '#/components/schemas/UpdateLineItemResponse'
         '400':
           description: Invalid request
           content:
@@ -1940,7 +2134,12 @@ paths:
         calculates tax at order time with the same TaxProvider and rounding as
         a quote, adds the tip, and returns a `Deprecation: true` header.
 
-        See "Error codes" and "Rollout and deprecation" in the API description.
+        Pickup is validated before payment is processed (see "Pickup
+        Validation on Create Order"). Any 4xx/5xx error means nothing was
+        charged, the cart is untouched, and the quote is not marked used.
+
+        Checks run in a fixed order; see "Check order on POST /orders",
+        "Error codes", and "Rollout and deprecation" in the API description.
       tags:
         - Customer - Orders
       requestBody:
@@ -1949,18 +2148,32 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/CreateOrderRequest'
-            example:
-              cartId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
-              locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
-              orderType: "asap"
-              paymentProvider: "stub"
-              quoteId: "9f8e7d6c-5b4a-4321-9876-0fedcba98765"
-              tipMinorUnits: 398
+            examples:
+              standard:
+                summary: Standard pickup with a quote and 15% tip (worked example)
+                value:
+                  cartId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                  locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+                  orderType: asap
+                  paymentProvider: stub
+                  quoteId: "9f8e7d6c-5b4a-4321-9876-0fedcba98765"
+                  tipMinorUnits: 398
+              scheduled:
+                summary: Schedule ahead for 13:00 PST, no tip
+                value:
+                  cartId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                  locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+                  orderType: order-ahead
+                  requestedPickupTime: "2026-12-05T13:00:00-08:00"
+                  paymentProvider: stub
+                  quoteId: "9f8e7d6c-5b4a-4321-9876-0fedcba98765"
+                  tipMinorUnits: 0
       responses:
         '201':
           description: |
             Order created. Example continues the worked example: quote total
-            before tip 2750 + 15% tip 398 = 3148 charged.
+            before tip 2750 + 15% tip 398 = 3148 charged. For asap orders
+            `estimatedReadyAt` is set; for order-ahead it is null.
           headers:
             Deprecation:
               description: |
@@ -1980,6 +2193,7 @@ paths:
                 locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
                 orderType: "asap"
                 status: "pending"
+                estimatedReadyAt: "2026-12-05T18:14:00Z"
                 subtotalMinorUnits: 2650
                 taxMinorUnits: 100
                 taxBreakdown:
@@ -2019,7 +2233,8 @@ paths:
           description: |
             Invalid request or payment failed. Codes: TIP_INVALID,
             QUOTE_CART_MISMATCH, QUOTE_REQUIRED (after the fallback period),
-            INVALID_REQUEST.
+            INVALID_REQUEST. Also covers a missing or non-RFC 3339
+            `requestedPickupTime` on an order-ahead order (no `code`, as today).
           content:
             application/json:
               schema:
@@ -2036,25 +2251,79 @@ paths:
         '409':
           description: |
             QUOTE_STALE (quote expired/unknown, different location, or cart
-            changed — re-quote), QUOTE_ALREADY_USED (double submit), or
+            changed — re-quote), QUOTE_ALREADY_USED (double submit),
             CART_HAS_UNAVAILABLE_ITEMS (fallback path only; body is
-            UnavailableItemsError).
+            UnavailableItemsError), or `PICKUP_UNAVAILABLE` (Standard/asap
+            pickup is not available right now — offer Schedule ahead starting
+            at `earliestScheduledSlot`).
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-              example:
-                error: "Your cart changed since the price was calculated. Please review the updated total."
-                code: "QUOTE_STALE"
+              examples:
+                quoteStale:
+                  value:
+                    error: "Your cart changed since the price was calculated. Please review the updated total."
+                    code: QUOTE_STALE
+                paused:
+                  value:
+                    error: "Pickup is paused at this location"
+                    code: PICKUP_UNAVAILABLE
+                    reason: paused
+                    pickupPausedUntil: "2026-12-05T21:10:00Z"
+                    earliestScheduledSlot: "2026-12-05T21:15:00Z"
+                closed:
+                  value:
+                    error: "This location is closed"
+                    code: PICKUP_UNAVAILABLE
+                    reason: closed
+                    pickupPausedUntil: null
+                    earliestScheduledSlot: "2026-12-06T15:30:00Z"
+                closingSoon:
+                  value:
+                    error: "Your order wouldn't be ready before closing"
+                    code: PICKUP_UNAVAILABLE
+                    reason: closing_soon
+                    pickupPausedUntil: null
+                    earliestScheduledSlot: "2026-12-06T15:30:00Z"
         '422':
-          description: The cart is empty
+          description: |
+            `CART_EMPTY`: the cart has no line items. Or `INVALID_PICKUP_TIME`:
+            the order-ahead `requestedPickupTime` is not a valid slot; `reason`
+            says which rule failed first.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-              example:
-                error: "Cart is empty"
-                code: "CART_EMPTY"
+              examples:
+                cartEmpty:
+                  value:
+                    error: "Cart is empty"
+                    code: CART_EMPTY
+                notOnSlot:
+                  value:
+                    error: "Pickup time must be on a 15-minute slot"
+                    code: INVALID_PICKUP_TIME
+                    reason: not_on_slot_boundary
+                    earliestScheduledSlot: "2026-12-05T20:45:00Z"
+                tooEarly:
+                  value:
+                    error: "Pickup time is earlier than the order can be ready"
+                    code: INVALID_PICKUP_TIME
+                    reason: before_earliest_slot
+                    earliestScheduledSlot: "2026-12-05T20:45:00Z"
+                outsideHours:
+                  value:
+                    error: "Pickup time is outside opening hours"
+                    code: INVALID_PICKUP_TIME
+                    reason: outside_opening_hours
+                    earliestScheduledSlot: "2026-12-05T20:45:00Z"
+                tooFar:
+                  value:
+                    error: "Pickup time can be at most 7 days ahead"
+                    code: INVALID_PICKUP_TIME
+                    reason: too_far_ahead
+                    earliestScheduledSlot: "2026-12-05T20:45:00Z"
         '500':
           description: Server error
           content:
