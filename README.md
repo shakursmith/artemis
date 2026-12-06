@@ -12,7 +12,8 @@ Artemis is a Go-based HTTP server that provides API endpoints for the Apollo iOS
 artemis/
 ├── main.go              # Application entry point and server setup
 ├── config/              # Configuration management
-│   └── config.go       # Environment variable loading
+│   ├── config.go       # Environment variable loading
+│   └── config_test.go  # Tax provider config gating tests
 ├── db/                  # SQLite database layer
 │   ├── database.go     # Database initialization (WAL mode, FK enforcement)
 │   ├── migrations.go   # Schema definitions (profiles, rooms, devices)
@@ -37,6 +38,7 @@ artemis/
 │   ├── govee.go        # Govee smart light endpoints
 │   ├── firetv.go       # Fire TV remote control endpoints
 │   └── camera.go       # Wyze camera endpoints
+├── tax/                 # TaxProvider: manual rates, Stripe Tax, fake (tests)
 ├── middleware/          # HTTP middleware
 │   ├── cors.go         # CORS headers for frontend requests
 │   └── logging.go      # Request logging middleware
@@ -205,6 +207,8 @@ All configuration is managed through environment variables. Copy `.env.example` 
 | `WYZE_BRIDGE_URL` | Wyze Bridge URL | `http://localhost:5050` |
 | `WYZE_BRIDGE_API_KEY` | Wyze Bridge API key (optional) | — |
 | `DB_PATH` | SQLite database path | `./pantheon.db` |
+| `TAX_PROVIDER` | Checkout tax provider: `manual` or `stripe` | `manual` |
+| `STRIPE_SECRET_KEY` | Stripe secret key; required for `TAX_PROVIDER=stripe` | — |
 
 **Note:** After changing `.env`, restart the server for changes to take effect.
 
@@ -288,6 +292,54 @@ curl -s -X PUT http://localhost:8080/api/business/<BUSINESS_ID>/featured-item \
   -H 'Content-Type: application/json' -d '{"itemId":"<ITEM_ID>"}' | jq .featuredItem
 curl -s http://localhost:8080/api/shop-config/<LOCATION_ID> | jq '{welcomeMessage, featuredItem}'
 ```
+
+### Checkout Quote & Tax (shop mode)
+
+Before showing the pay button, the app asks the server for a **price quote**:
+real per-line subtotals and tax, a tax breakdown, fees, the total before tip,
+and 10/15/20% tip suggestions. The client never calculates tax. Each quote is
+saved in `checkout_quotes` for 15 minutes with a SHA-256 fingerprint of the
+cart, so `POST /orders` can charge exactly what was quoted. See "Checkout Price
+Quote" in `contracts/cart-checkout.yaml` and "Tax settings" in
+`contracts/store-info.yaml`.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/cart/{cartId}/quote` | Price the cart for pickup at `{"locationId": "..."}` |
+| GET | `/api/location/{id}/tax-settings` | Location's tax rates + active provider |
+| PUT | `/api/location/{id}/tax-settings` | Set `taxRatePercent` (0–20, ≤3 decimals), optional `groceryTaxRatePercent` |
+
+**How tax is calculated** (`tax/` package, chosen by `TAX_PROVIDER`):
+
+- **`manual` (default)** — each line is taxed by its item's `taxCategory`:
+  `prepared_food` → `taxRatePercent`, `grocery` → `groceryTaxRatePercent`,
+  `non_taxable` → 0. Rates are stored as integer milli-percent (9.5% = 9500);
+  tax is rounded half-up **per line** and the total is the sum of lines. A
+  location with no rate set returns 502 `TAX_UNAVAILABLE`. Locations that
+  existed before tax settings were backfilled once with 9%.
+- **`stripe`** — calls the Stripe Tax Calculations API with the store address
+  and a Stripe tax code per category (`txcd_40060003` prepared food,
+  `txcd_40040000` grocery, `txcd_00000000` non-taxable). The Stripe
+  calculation ID is saved on the quote. **Gotcha:** Stripe returns 0 tax
+  (no error) anywhere your account has no tax registration — add
+  registrations in the Stripe Dashboard before switching.
+- Any provider failure returns **502 `TAX_UNAVAILABLE`** — never a 0-tax quote.
+
+Item `taxCategory` is read/written on the product catalog endpoints (omitted on
+create / bulk import = `prepared_food`; omitted on update = unchanged).
+
+```bash
+# Seed shop (SEED_SHOP_DATA=true) is at 9.5% / grocery 0%
+LOC=l0000000-0000-0000-0000-000000000001
+curl -s -X PUT localhost:8080/api/location/$LOC/tax-settings -d '{"taxRatePercent":9.5}' | jq
+curl -s -X POST localhost:8080/api/cart/<CART_ID>/quote -d "{\"locationId\":\"$LOC\"}" | jq
+```
+
+**Manual Stripe check (not in CI):** set `TAX_PROVIDER=stripe` and a test-mode
+`STRIPE_SECRET_KEY`, add a test tax registration for the store's state (seed
+store is Portland, OR — Oregon has no sales tax, so update the location address
+to a taxing state or expect 0), restart, and request a quote: `taxProvider`
+should be `stripe` and tax should match Stripe's calculation.
 
 ### Integration Endpoints
 
