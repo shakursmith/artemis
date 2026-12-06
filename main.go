@@ -94,6 +94,7 @@ func main() {
 	favoritesHandler := handlers.NewFavoritesHandler(database)
 	cartHandler := handlers.NewCartHandler(database)
 	orderHandler := handlers.NewOrderHandler(database)
+	pickupHandler := handlers.NewPickupHandler(database)
 	shopConfigHandler := handlers.NewShopConfigHandler(database)
 	reviewHandler := handlers.NewReviewHandler(database)
 	businessPhotosHandler := handlers.NewBusinessPhotosHandler(database)
@@ -263,6 +264,13 @@ func main() {
 	mux.HandleFunc("PUT "+cfg.APIBasePath+"/order/{orderId}/cancel", orderHandler.HandleCancelOrder)
 	mux.HandleFunc("PUT "+cfg.APIBasePath+"/order/{orderId}/status", orderHandler.HandleUpdateOrderStatus)
 	mux.HandleFunc("GET "+cfg.APIBasePath+"/location/{locationId}/orders/events", orderHandler.HandleOrderEventsSSE)
+
+	// Pickup endpoints (MO-010, contracts/pickup.yaml): busy mode / pause
+	// controls, the pickup-time estimate, and scheduled pickup slots.
+	mux.HandleFunc("GET "+cfg.APIBasePath+"/location/{locationId}/pickup-settings", pickupHandler.HandleGetPickupSettings)
+	mux.HandleFunc("PUT "+cfg.APIBasePath+"/location/{locationId}/pickup-settings", pickupHandler.HandleUpdatePickupSettings)
+	mux.HandleFunc("GET "+cfg.APIBasePath+"/location/{locationId}/pickup-slots", pickupHandler.HandleGetPickupSlots)
+	mux.HandleFunc("GET "+cfg.APIBasePath+"/cart/{cartId}/pickup-estimate", pickupHandler.HandleGetPickupEstimate)
 
 	// Shop Config endpoint (composite in-shop bootstrap payload)
 	mux.HandleFunc("GET "+cfg.APIBasePath+"/shop-config/{locationId}", shopConfigHandler.HandleGetShopConfig)
@@ -480,6 +488,11 @@ func main() {
 	log.Printf("   - PUT    %s/order/{id}/cancel - Cancel order (customer)", cfg.APIBasePath)
 	log.Printf("   - PUT    %s/order/{id}/status - Update order status (business)", cfg.APIBasePath)
 	log.Printf("   - GET    %s/location/{id}/orders/events - SSE stream for order updates", cfg.APIBasePath)
+	log.Printf("  Pickup (Shop Mode):")
+	log.Printf("   - GET    %s/location/{id}/pickup-settings - Get busy mode / pause settings", cfg.APIBasePath)
+	log.Printf("   - PUT    %s/location/{id}/pickup-settings - Replace busy mode / pause settings", cfg.APIBasePath)
+	log.Printf("   - GET    %s/location/{id}/pickup-slots?date=&cartId= - List scheduled pickup slots", cfg.APIBasePath)
+	log.Printf("   - GET    %s/cart/{id}/pickup-estimate?locationId= - Estimate pickup time", cfg.APIBasePath)
 	log.Printf("  Shop Config (Composite Endpoint):")
 	log.Printf("   - GET    %s/shop-config/{locationId} - Get shop config (composite)", cfg.APIBasePath)
 	log.Printf("  Reviews (Shop Mode):")

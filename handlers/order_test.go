@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/pantheon/artemis/db"
 )
@@ -127,12 +128,16 @@ func TestCreateOrder_OrderAhead(t *testing.T) {
 	w2 := httptest.NewRecorder()
 	cartHandler.HandleAddLineItem(w2, req2)
 
-	// Create order-ahead order
+	// Create order-ahead order. Since MO-010 the time must be a valid future
+	// slot (15-minute grid, after the earliest slot, within 7 days), so pin
+	// the handler clock and pick a slot two hours later. The location has no
+	// hours configured, so any time of day is inside hours.
+	h.Now = func() time.Time { return time.Date(2026, 12, 5, 20, 21, 0, 0, time.UTC) }
 	orderBody := `{
 		"cartId": "` + cart.ID + `",
 		"locationId": "` + location.ID + `",
 		"orderType": "order-ahead",
-		"requestedPickupTime": "2026-11-01T19:30:00Z",
+		"requestedPickupTime": "2026-12-05T22:30:00Z",
 		"paymentProvider": "stub"
 	}`
 	req3 := httptest.NewRequest(http.MethodPost, "/api/orders", bytes.NewBufferString(orderBody))
