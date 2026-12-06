@@ -1,0 +1,462 @@
+openapi: 3.0.0
+info:
+  title: Artemis Push Notifications API
+  version: 1.0.0
+  description: |
+    Apple Push Notification service (APNs) support for order updates
+    (added in MO-028). Two audiences:
+
+    - **Customers** get told when their order is accepted, ready, or
+      declined/cancelled.
+    - **Staff** devices at a location get told when a new order arrives.
+
+    Push is in addition to, not instead of, the kiosk SSE stream
+    (`GET /location/{locationId}/orders/events`, contracts/cart-checkout.yaml).
+    The order lifecycle, reason codes, auto-accept, and pending timeout that
+    trigger these pushes are defined in contracts/cart-checkout.yaml
+    ("Order Lifecycle (state machine, MO-028)").
+
+    ## Device registration
+
+    The app registers its APNs device token after the user grants
+    notification permission, and again whenever iOS hands it a new token
+    (tokens can change after restore/reinstall).
+
+    - `POST /push/devices` upserts **on `token`**: one token = one
+      registration. Registering the same token again replaces its
+      `environment`, `role`, `customerId`, and `locationId`.
+    - `DELETE /push/devices/{token}` removes it (sign-out, leaving business
+      mode, or notifications turned off).
+
+    | role | Required id | Receives |
+    |------|-------------|----------|
+    | `customer` | `customerId` | Pushes about that customer's orders |
+    | `staff` | `locationId` | New-order pushes for that location |
+
+    Because the key is the token, a device is **either** a customer device
+    **or** a staff device for one location at a time. The app re-registers
+    when the user switches modes (enter business mode → `role: staff`;
+    leave → `role: customer`, or `DELETE` if signed out). A shop owner who
+    also orders as a customer only gets customer pushes while in customer
+    mode. If that turns out to be a problem, a later change can upsert on
+    (token, role) instead.
+
+    A customer can have several devices (phone + iPad); all get the push. A
+    location can have any number of staff devices.
+
+    ### Environments
+
+    `environment` says which APNs gateway the token belongs to:
+    `sandbox` for Xcode/debug builds, `production` for TestFlight/App Store.
+    Sending a token to the wrong gateway fails with `BadDeviceToken`, so the
+    server sends each token to the gateway it was registered with. Apollo
+    can detect this from the `aps-environment` entitlement at build time.
+
+    ### Stale tokens
+
+    When APNs answers `410 Unregistered`, or `400 BadDeviceToken` for the
+    token's own environment, the server deletes that registration. Other
+    failures (network, 429, 5xx) are logged and the push is dropped. No
+    retry queue in this version.
+
+    ## Events and recipients
+
+    Every push carries `type`, `orderId`, and `locationId` so the app can
+    deep-link to the order. Times are shown in the **location's timezone**
+    (`h:mm a`, e.g. "12:45 PM"). Money uses the order's currency
+    (`$24.00`). `#A1B2` is the **order display number**: `#` + the first 4
+    characters of the order ID, uppercased. The app shows the same number on
+    order cards so staff can match them.
+
+    | Trigger | `type` | Recipient | Title | Body | Sound / level |
+    |---------|--------|-----------|-------|------|---------------|
+    | Order created as `pending` (needs action) | `new_order` | staff devices at the location | "New order #A1B2" | "3 items · $24.00 · pickup 12:45 PM" | `default`, `time-sensitive` |
+    | Order created as `confirmed` (auto-accept) | `new_order_auto_accepted` | staff devices at the location | "New order #A1B2 (auto-accepted)" | same as `new_order` | none, `passive` |
+    | `pending → confirmed` (staff) **or** created as `confirmed` (auto-accept) | `order_accepted` | the customer's devices | "Order accepted" | "Ready around 12:45 PM at Brew & Bytes Coffee" | `default`, `active` |
+    | `→ ready` | `order_ready` | customer | "Your order is ready" | "Pick up at Brew & Bytes Coffee" | `default`, `time-sensitive` |
+    | `pending → cancelled` by staff | `order_declined` | customer | "Order declined" | reason text + " You've been refunded." | `default`, `active` |
+    | `confirmed/preparing/ready → cancelled` by staff | `order_cancelled` | customer | "Order cancelled" | reason text + " You've been refunded." | `default`, `active` |
+    | `pending → cancelled` by timeout (`no_response`) | `order_declined` | customer | "Order not accepted" | "The shop didn't respond in time. You've been refunded." | `default`, `active` |
+
+    Body details:
+    - **Item count** is the sum of line-item quantities ("1 item" /
+      "3 items"). **Amount** is `totalMinorUnits`.
+    - **Pickup time** is `estimatedReadyAt` for asap orders, and
+      `requestedPickupTime` for order-ahead orders, which are shown as
+      "pickup Sat 12:45 PM" when not today. If neither is set, the
+      " · pickup …" part is left out. "Ready around …" in `order_accepted`
+      uses the same time (asap: "Ready around 12:45 PM"; order-ahead:
+      "Scheduled for 12:45 PM").
+    - **Location name** is `locations.name`.
+    - **Reason text** is the customer-facing text for `statusReason` from the
+      reason table in contracts/cart-checkout.yaml; for `other` it is the
+      staff `note`. " You've been refunded." is added only when the payment
+      was actually refunded (`paymentStatus` became `refunded`).
+
+    **No push** for:
+    - `→ preparing` (noise) or `→ completed` (the customer is at the counter).
+    - The customer cancelling their own order (`PUT /order/{orderId}/cancel`):
+      they just did it, and the app already shows the result. Staff see it on
+      the kiosk via SSE `order_updated`.
+    - Idempotent status re-sends (same status → no change → no push).
+
+    `confirmed → ready` and `preparing → ready` both send `order_ready`;
+    that's the only customer push between accept and pickup.
+
+    If staff cancel a `pending` order with `reason: customer_request` (the
+    customer asked in person/by phone), the push uses `order_cancelled` /
+    "Order cancelled" instead of "declined", since the shop didn't refuse it.
+
+    When `customerId` has no registered devices, or a location has no staff
+    devices, nothing is sent and nothing fails.
+
+    ## Payload shape
+
+    Standard APNs JSON. The app reads the custom keys at the top level, next
+    to `aps`:
+
+    ```json
+    {
+      "aps": {
+        "alert": {
+          "title": "New order #A1B2",
+          "body": "3 items · $24.00 · pickup 12:45 PM"
+        },
+        "sound": "default",
+        "interruption-level": "time-sensitive",
+        "thread-id": "order-a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+      },
+      "type": "new_order",
+      "orderId": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+      "locationId": "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d",
+      "status": "pending"
+    }
+    ```
+
+    - `aps.sound` is omitted for `new_order_auto_accepted` (silent banner).
+    - `aps.thread-id` = `order-<orderId>` groups all pushes for one order in
+      Notification Center.
+    - `status` is the order's status after the change (`pending` for
+      `new_order`, `confirmed` for `order_accepted` and
+      `new_order_auto_accepted`, `ready`, `cancelled`).
+    - Cancel pushes add `"reason": "<statusReason>"`, so the app can
+      decorate without fetching the order first.
+    - The schema is `PushPayload` below. Apps must ignore unknown keys and
+      unknown `type` values (show the alert, deep-link by `orderId`).
+
+    APNs request headers the server sends: `apns-topic: <APNS_BUNDLE_ID>`,
+    `apns-push-type: alert`, `apns-priority: 10` (5 for
+    `new_order_auto_accepted`), `apns-collapse-id: <orderId>-<type>`.
+
+    ## Delivery rules
+
+    - Pushes are sent **after** the order change is saved, asynchronously.
+      A push failure never fails, delays, or rolls back the HTTP request
+      that caused it.
+    - Pushes are triggered by the server-side change, whoever caused it:
+      `POST /orders` (new order / auto-accept), `PUT /order/{orderId}/status`,
+      and the pending-timeout job.
+    - Ordering between pushes for the same order is best-effort (APNs gives
+      no guarantee). The app should fetch the order on tap rather than trust
+      the payload's `status`.
+
+    ## Server configuration
+
+    | Env var | Meaning |
+    |---------|---------|
+    | `APNS_KEY_PATH` | Path to the `.p8` token-signing key from the Apple Developer account |
+    | `APNS_KEY_ID` | Key ID of that `.p8` key |
+    | `APNS_TEAM_ID` | Apple Developer Team ID |
+    | `APNS_BUNDLE_ID` | App bundle ID, sent as `apns-topic` |
+    | `APNS_USE_SANDBOX` | `true` = only the sandbox gateway is configured (local dev). Default `false`. Tokens are still routed by their registered `environment` when both gateways are available |
+    | `ORDER_ACCEPT_TIMEOUT_MINUTES` | Pending-timeout for asap orders (default 10, `0` disables). Defined in contracts/cart-checkout.yaml; listed here because it triggers `order_declined` pushes |
+
+    If any of `APNS_KEY_PATH`, `APNS_KEY_ID`, `APNS_TEAM_ID`,
+    `APNS_BUNDLE_ID` is unset, the server uses a **log-only sender**: it
+    logs each push (recipient token prefix, title, body, type) and sends
+    nothing. Device registration still works, so the whole flow can be
+    tested locally without Apple credentials. A bad key file at startup is
+    logged and falls back to the log-only sender rather than crashing.
+
+    ## Before production: authentication (known gap)
+
+    There is no authentication yet. Anyone can register any token for any
+    `customerId` (and receive that customer's order pushes) or any
+    `locationId` (and receive that shop's new-order pushes), and anyone
+    who knows a token can delete it. Accepted for the prototype. Before
+    production:
+    - customer registration must require the signed-in customer to match
+      `customerId`;
+    - staff registration must require a staff account authorized for
+      `locationId`;
+    - `DELETE` must require the owner of the registration.
+
+    ## Migration notes
+
+    New table `push_devices`:
+    - `token` (TEXT, primary key — the APNs device token, lowercase hex)
+    - `platform` (TEXT, `ios`)
+    - `environment` (TEXT, `sandbox` | `production`)
+    - `role` (TEXT, `customer` | `staff`)
+    - `customer_id` (TEXT, nullable, FK customers ON DELETE CASCADE; set when role = customer)
+    - `location_id` (TEXT, nullable, FK locations ON DELETE CASCADE; set when role = staff)
+    - `created_at`, `updated_at` (timestamps)
+    - Index on `customer_id`, index on `location_id`
+
+servers:
+  - url: /api
+    description: Default API base path (configurable via API_BASE_PATH env var)
+
+tags:
+  - name: Push
+    description: Device registration for push notifications
+
+paths:
+  /push/devices:
+    post:
+      summary: Register (or update) a push device
+      description: |
+        Upserts the device by `token`. `customerId` is required when
+        `role: customer`; `locationId` is required when `role: staff`. The
+        id that doesn't match the role is ignored and stored as null.
+
+        **Not authenticated yet** — see "Before production".
+      operationId: registerPushDevice
+      tags: [Push]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterPushDeviceRequest'
+            examples:
+              customer:
+                summary: Customer device (debug build)
+                value:
+                  token: "740f4707bebcf74f9b7c25d48e3358945f6aa01da5ddb387462c7eaf61bb78ad"
+                  platform: "ios"
+                  environment: "sandbox"
+                  role: "customer"
+                  customerId: "c1d2e3f4-a5b6-7890-cdef-123456789012"
+              staff:
+                summary: Staff device in business mode (App Store build)
+                value:
+                  token: "740f4707bebcf74f9b7c25d48e3358945f6aa01da5ddb387462c7eaf61bb78ad"
+                  platform: "ios"
+                  environment: "production"
+                  role: "staff"
+                  locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+      responses:
+        '204':
+          description: Registered (created or updated). No body.
+        '400':
+          description: |
+            Invalid body, `code: INVALID_REQUEST`. Examples: malformed JSON;
+            missing or non-hex `token`; `platform` not `ios`; `environment`
+            not `sandbox`/`production`; `role` not `customer`/`staff`;
+            `customerId` missing for `customer`; `locationId` missing for
+            `staff`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "customerId is required when role is customer"
+                code: "INVALID_REQUEST"
+        '404':
+          description: The `customerId` or `locationId` doesn't exist.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                customer:
+                  value:
+                    error: "Customer not found"
+                    code: "CUSTOMER_NOT_FOUND"
+                location:
+                  value:
+                    error: "Location not found"
+                    code: "LOCATION_NOT_FOUND"
+        '500':
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /push/devices/{token}:
+    delete:
+      summary: Unregister a push device
+      description: |
+        Removes the registration for this token. Idempotent: an unknown token
+        also returns 204, so the app can call it on every sign-out without
+        checking first.
+
+        **Not authenticated yet** — see "Before production".
+      operationId: unregisterPushDevice
+      tags: [Push]
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[0-9a-fA-F]{64,200}$'
+          description: The APNs device token (hex)
+      responses:
+        '204':
+          description: Removed (or was not registered). No body.
+        '400':
+          description: Token is not hex / wrong length
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "Invalid token"
+                code: "INVALID_REQUEST"
+        '500':
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+components:
+  schemas:
+    RegisterPushDeviceRequest:
+      type: object
+      required: [token, platform, environment, role]
+      properties:
+        token:
+          type: string
+          pattern: '^[0-9a-fA-F]{64,200}$'
+          description: |
+            APNs device token as hex (what iOS gives you as `Data`, hex
+            encoded). Stored lowercase; the upsert key. APNs tokens are
+            currently 32 bytes (64 hex chars) but Apple says not to rely on
+            the length, so up to 200 chars is accepted.
+          example: "740f4707bebcf74f9b7c25d48e3358945f6aa01da5ddb387462c7eaf61bb78ad"
+        platform:
+          type: string
+          enum: [ios]
+          description: Only `ios` for now
+          example: "ios"
+        environment:
+          type: string
+          enum: [sandbox, production]
+          description: Which APNs gateway this token belongs to
+          example: "sandbox"
+        role:
+          type: string
+          enum: [customer, staff]
+          example: "customer"
+        customerId:
+          type: string
+          format: uuid
+          description: Required when `role` is `customer`
+          example: "c1d2e3f4-a5b6-7890-cdef-123456789012"
+        locationId:
+          type: string
+          format: uuid
+          description: Required when `role` is `staff`
+          example: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+
+    PushEventType:
+      type: string
+      description: |
+        See "Events and recipients". `order_declined` is sent for every
+        `pending → cancelled` change (staff decline, or the pending-timeout job
+        with reason `no_response`, titled "Order not accepted"), except staff
+        cancelling with `reason: customer_request`. `order_cancelled` is sent
+        for `confirmed/preparing/ready → cancelled` by staff, and for that
+        `pending` + `customer_request` case.
+      enum:
+        - new_order
+        - new_order_auto_accepted
+        - order_accepted
+        - order_ready
+        - order_declined
+        - order_cancelled
+
+    PushPayload:
+      type: object
+      description: |
+        The JSON body the server sends to APNs (and the `userInfo` the app
+        receives). Documented here so Apollo can decode it; it is not an HTTP
+        response from Artemis.
+      required: [aps, type, orderId, locationId, status]
+      properties:
+        aps:
+          type: object
+          required: [alert]
+          properties:
+            alert:
+              type: object
+              required: [title, body]
+              properties:
+                title:
+                  type: string
+                  example: "Order accepted"
+                body:
+                  type: string
+                  example: "Ready around 12:45 PM at Brew & Bytes Coffee"
+            sound:
+              type: string
+              description: "`default`, or omitted for `new_order_auto_accepted`"
+              example: "default"
+            interruption-level:
+              type: string
+              enum: [passive, active, time-sensitive]
+              example: "active"
+            thread-id:
+              type: string
+              description: "`order-<orderId>`"
+              example: "order-a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        type:
+          $ref: '#/components/schemas/PushEventType'
+        orderId:
+          type: string
+          format: uuid
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        locationId:
+          type: string
+          format: uuid
+          example: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+        status:
+          type: string
+          enum: [pending, confirmed, preparing, ready, completed, cancelled]
+          description: The order status after the change that caused the push
+          example: "confirmed"
+        reason:
+          type: string
+          enum: [item_unavailable, too_busy, closing_soon, kitchen_issue, customer_request, no_response, other]
+          description: Only on `order_declined` / `order_cancelled`
+          example: "item_unavailable"
+      example:
+        aps:
+          alert:
+            title: "Order declined"
+            body: "An item in your order is unavailable. You've been refunded."
+          sound: "default"
+          interruption-level: "active"
+          thread-id: "order-a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        type: "order_declined"
+        orderId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+        status: "cancelled"
+        reason: "item_unavailable"
+
+    Error:
+      type: object
+      description: Standard Artemis error, with a machine-readable `code`
+      required: [error]
+      properties:
+        error:
+          type: string
+          example: "Customer not found"
+        code:
+          type: string
+          enum: [INVALID_REQUEST, CUSTOMER_NOT_FOUND, LOCATION_NOT_FOUND]
+          example: "CUSTOMER_NOT_FOUND"
