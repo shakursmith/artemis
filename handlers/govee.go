@@ -64,7 +64,9 @@ func HandleGetDevices(goveeClients []*govee.Client) http.HandlerFunc {
 		log.Printf("💡 Fetching Govee devices from %d account(s) - Client: %s", len(goveeClients), r.RemoteAddr)
 
 		// Collect all devices from all API keys
-		var allDevices []DeviceResponse
+		// Non-nil so an empty result encodes as [] (not null) — keeps clients that
+		// decode an array working when Govee is not configured.
+		allDevices := []DeviceResponse{}
 
 		// Fetch devices from each API key
 		for apiKeyIndex, client := range goveeClients {

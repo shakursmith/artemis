@@ -52,15 +52,20 @@ func main() {
 		}
 	}
 
-	// Initialize Govee API clients for controlling smart lights
-	// Create primary client (required)
-	goveeClients := []*govee.Client{
-		govee.NewClient(cfg.GoveeAPIKey),
+	// Initialize Govee API clients for controlling smart lights.
+	// Govee is OPTIONAL: with no GOVEE_API_KEY the slice stays empty and the
+	// Govee handlers report "no clients" instead of crashing startup.
+	goveeClients := []*govee.Client{}
+	if cfg.GoveeAPIKey != "" {
+		goveeClients = append(goveeClients, govee.NewClient(cfg.GoveeAPIKey))
+		log.Printf("💡 Primary Govee client initialized")
+	} else {
+		log.Printf("💡 GOVEE_API_KEY not set - Govee smart light integration disabled")
 	}
-	log.Printf("💡 Primary Govee client initialized")
 
-	// Create secondary client if API key is configured
-	if cfg.GoveeAPIKeySecondary != "" {
+	// Create secondary client if API key is configured (only meaningful
+	// alongside a primary key, since API key indexes are positional).
+	if cfg.GoveeAPIKey != "" && cfg.GoveeAPIKeySecondary != "" {
 		goveeClients = append(goveeClients, govee.NewClient(cfg.GoveeAPIKeySecondary))
 		log.Printf("💡 Secondary Govee client initialized (devices from both accounts will be shown)")
 	}

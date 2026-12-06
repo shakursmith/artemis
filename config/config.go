@@ -19,7 +19,8 @@ type Config struct {
 
 	// Govee Smart Light Integration
 	// Primary API key from https://developer.govee.com
-	// Required to control Govee smart lights and devices
+	// Optional: leave empty to run Artemis without Govee. Needed only to
+	// control Govee smart lights and devices.
 	GoveeAPIKey           string
 
 	// Secondary Govee API key (optional)
@@ -138,19 +139,12 @@ func (c *Config) GetAddress() string {
 	return fmt.Sprintf("%s:%s", c.Host, c.Port)
 }
 
-// Validate checks that all required configuration values are present
-// Returns an error if any critical configuration is missing
+// Validate checks that all required configuration values are present.
+// Returns an error if any critical configuration is missing.
+//
+// Nothing is currently required: Govee (smart lights) is an optional
+// integration, so Artemis starts fine without GOVEE_API_KEY. Keep this hook
+// for settings that become genuinely mandatory later.
 func (c *Config) Validate() error {
-	// Check for Govee API key
-	// Get your API key from https://developer.govee.com
-	// 1. Sign up or log in with your Govee account
-	// 2. Navigate to "My Applications"
-	// 3. Click "Create Application"
-	// 4. Fill in application name and description
-	// 5. Copy the generated API key to .env file as GOVEE_API_KEY=your_key
-	if c.GoveeAPIKey == "" {
-		return fmt.Errorf("GOVEE_API_KEY is required but not set in .env file")
-	}
-
 	return nil
 }

@@ -36,3 +36,12 @@ func TestLoad_TaxProviderFromEnv(t *testing.T) {
 		t.Errorf("effective provider = %q, want stripe", cfg.EffectiveTaxProvider())
 	}
 }
+
+// TestValidate_GoveeOptional guards the rule that Artemis must boot without
+// any Govee credentials.
+func TestValidate_GoveeOptional(t *testing.T) {
+	cfg := &Config{GoveeAPIKey: ""}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate() with no Govee key = %v, want nil", err)
+	}
+}
