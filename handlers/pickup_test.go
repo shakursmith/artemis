@@ -56,7 +56,7 @@ func setupPickupFixture(t *testing.T) *pickupFixture {
 	f.pickup = NewPickupHandler(database)
 	f.pickup.Now = func() time.Time { return workedNow }
 	f.orders = NewOrderHandler(database)
-	f.orders.Now = func() time.Time { return workedNow }
+	f.orders.now = func() time.Time { return workedNow }
 
 	customer, _ := db.CreateCustomer(database, "Pat")
 	business, _ := db.CreateBusiness(database, "Pickup Cafe", nil)
@@ -70,6 +70,11 @@ func setupPickupFixture(t *testing.T) *pickupFixture {
 		`"sunday":{"ranges":[{"open":"07:00","close":"17:00"}]}}`
 	if _, err := db.UpdateLocation(database, location.ID, "Main", nil, nil, nil, nil, nil, nil, nil, nil, &tz, &hours, nil); err != nil {
 		t.Fatalf("UpdateLocation: %v", err)
+	}
+	// MO-019: order creation prices the cart through the tax provider, which
+	// refuses (502 TAX_UNAVAILABLE) when the location has no rate configured.
+	if _, err := database.Exec(`UPDATE locations SET tax_rate_milli_percent = 9000 WHERE id = ?`, location.ID); err != nil {
+		t.Fatalf("set tax rate: %v", err)
 	}
 
 	menu, _ := db.CreateProductMenu(database, business.ID, "Menu", nil, true, 0)
@@ -463,7 +468,7 @@ func TestCreateOrder_AsapUnavailable(t *testing.T) {
 
 	t.Run("closed", func(t *testing.T) {
 		f := setupPickupFixture(t)
-		f.orders.Now = func() time.Time { return time.Date(2026, 12, 5, 14, 50, 0, 0, time.UTC) } // 06:50 PST
+		f.orders.now = func() time.Time { return time.Date(2026, 12, 5, 14, 50, 0, 0, time.UTC) } // 06:50 PST
 		w := f.createOrder(t, "asap", "")
 		m := decodeMap(t, w)
 		if w.Code != http.StatusConflict || m["reason"] != "closed" || m["earliestScheduledSlot"] != "2026-12-05T15:30:00Z" {
@@ -473,7 +478,7 @@ func TestCreateOrder_AsapUnavailable(t *testing.T) {
 
 	t.Run("closing soon", func(t *testing.T) {
 		f := setupPickupFixture(t)
-		f.orders.Now = func() time.Time { return time.Date(2026, 12, 6, 0, 45, 0, 0, time.UTC) } // 16:45 PST
+		f.orders.now = func() time.Time { return time.Date(2026, 12, 6, 0, 45, 0, 0, time.UTC) } // 16:45 PST
 		w := f.createOrder(t, "asap", "")
 		if m := decodeMap(t, w); w.Code != http.StatusConflict || m["reason"] != "closing_soon" {
 			t.Errorf("closing soon: %d %v", w.Code, m)
@@ -666,5 +671,35 @@ func TestItemPrepTime_BulkImport(t *testing.T) {
 		if got != want {
 			t.Errorf("%s prep = %d, want %d", name, got, want)
 		}
+	}
+}
+
+// A rejected pickup time must be caught BEFORE the quote is claimed and
+// before any payment call (supervisor note on the MO-019 merge): the
+// customer is never charged, and the same quote still works on a retry with
+// a valid time.
+func TestCreateOrder_PickupRejectionDoesNotConsumeQuoteOrCharge(t *testing.T) {
+	f := newOrderFixture(t) // MO-019 fixture: recording payment provider + real quotes
+	f.addLine(t, f.latteID, 1)
+	q := f.quote(t)
+
+	// f.now is 18:00Z; 18:05Z is off the 15-minute grid, which is rejected
+	// regardless of the location's hours.
+	w := f.place(t, map[string]any{
+		"quoteId":             q.QuoteID,
+		"orderType":           "order-ahead",
+		"requestedPickupTime": "2026-12-05T18:05:00Z",
+	})
+	expectCode(t, w, http.StatusUnprocessableEntity, "INVALID_PICKUP_TIME")
+	f.expectNothingCharged(t, q.QuoteID)
+
+	// Retrying with the same quote and an on-grid time a day out succeeds.
+	w = f.place(t, map[string]any{
+		"quoteId":             q.QuoteID,
+		"orderType":           "order-ahead",
+		"requestedPickupTime": "2026-12-06T18:00:00Z",
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("retry with valid time: expected 201, got %d: %s", w.Code, w.Body.String())
 	}
 }

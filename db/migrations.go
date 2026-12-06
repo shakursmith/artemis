@@ -675,6 +675,21 @@ func RunMigrations(db *sql.DB) error {
 		// computed once at order creation. NULL for order-ahead orders and for
 		// orders created before this column existed.
 		`ALTER TABLE orders ADD COLUMN estimated_ready_at DATETIME`,
+
+		// Order pricing from the checkout quote (MO-017 contract, MO-019).
+		// total_minor_units = subtotal + tax + fees + tip. Orders placed before
+		// this change get tip/fees 0, an empty breakdown and a NULL provider /
+		// quote_id — exactly what the contract says old orders look like.
+		// tax_breakdown is a JSON array of TaxBreakdownEntry.
+		// quote_id is UNIQUE (one order per quote) but SQLite can't ADD a UNIQUE
+		// column, so the unique index is created right after this loop.
+		`ALTER TABLE orders ADD COLUMN tip_minor_units INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE orders ADD COLUMN fees_minor_units INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE orders ADD COLUMN tax_breakdown TEXT DEFAULT '[]'`,
+		`ALTER TABLE orders ADD COLUMN tax_provider TEXT`,
+		`ALTER TABLE orders ADD COLUMN quote_id TEXT`,
+		// Per-line tax snapshot copied from the quote line (MO-019).
+		`ALTER TABLE order_line_items ADD COLUMN tax_minor_units INTEGER DEFAULT 0`,
 	}
 	for _, alter := range alterMigrations {
 		_, err := db.Exec(alter)
@@ -685,6 +700,13 @@ func RunMigrations(db *sql.DB) error {
 				return fmt.Errorf("failed to run alter migration: %w", err)
 			}
 		}
+	}
+
+	// One order per checkout quote (MO-019). Must run after orders.quote_id is
+	// added above. SQLite treats NULLs as distinct, so the many legacy orders
+	// with quote_id NULL don't collide.
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_quote_id ON orders(quote_id)`); err != nil {
+		return fmt.Errorf("failed to create orders.quote_id index: %w", err)
 	}
 
 	// Add locations.tax_rate_milli_percent and backfill existing rows (MO-018).
