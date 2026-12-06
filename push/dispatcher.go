@@ -3,6 +3,7 @@ package push
 import (
 	"context"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -186,6 +187,11 @@ func customerCancelled(o Order, e Event) Message {
 		body = "Your order was cancelled."
 	}
 	if e.Refunded {
+		// Staff notes may lack end punctuation ("Out of oat milk"); add a
+		// period so the two sentences don't run together.
+		if !strings.HasSuffix(body, ".") && !strings.HasSuffix(body, "!") && !strings.HasSuffix(body, "?") {
+			body += "."
+		}
 		body += " You've been refunded."
 	}
 	m := customerMessage(o, pushType, title, body, interruptionActive)
