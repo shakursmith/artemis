@@ -1,7 +1,7 @@
 openapi: 3.0.0
 info:
   title: Artemis Shop Config API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Composite endpoint that returns everything the customer app needs to bootstrap
     the in-shop experience in a single call: business branding, location hours/status,
@@ -35,6 +35,10 @@ info:
       `customerId` query param is provided
     - `pickupSettings.isPaused`: `pickupPausedUntil` is set and in the future
       (see contracts/pickup.yaml)
+    - `pickupSettings.autoAcceptOrders` (MO-028): whether new orders at this
+      location skip `pending` and start as `confirmed` (see "Auto-accept" in
+      contracts/cart-checkout.yaml and "Order acceptance settings" in
+      contracts/store-info.yaml). Default false.
 
 servers:
   - url: /api
@@ -315,6 +319,9 @@ components:
 
         This is display data (e.g. a "Pickup paused" banner). For the actual
         ready time, call `GET /cart/{cartId}/pickup-estimate`.
+        `autoAcceptOrders` was added in MO-028. It is always sent by servers
+        that have MO-028 but is not in `required`, so older fixtures still
+        decode; clients should treat a missing value as `false`.
       required:
         - locationId
         - busyModeEnabled
@@ -344,6 +351,17 @@ components:
         isPaused:
           type: boolean
           description: Computed server-side; prefer this over comparing to the device clock
+          example: false
+        autoAcceptOrders:
+          type: boolean
+          default: false
+          description: |
+            Added in MO-028. When true, new orders at this location are
+            created as `confirmed` (no staff tap needed) and the customer gets
+            the "Order accepted" push right away. When false (default), orders
+            start as `pending` and asap orders time out after
+            `ORDER_ACCEPT_TIMEOUT_MINUTES`. The customer app can use this to
+            set expectations ("Orders here are accepted automatically").
           example: false
 
     # =========================================================================

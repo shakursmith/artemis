@@ -35,7 +35,61 @@ info:
     - A location with no rate set (`taxRatePercent: null`) can't be quoted:
       POST /cart/{cartId}/quote returns 502 TAX_UNAVAILABLE. Existing locations
       are backfilled with 9.0 (the old hardcoded rate) at rollout.
-  version: 1.1.0
+
+    **Order acceptance settings (MO-028):**
+    Each location has `autoAcceptOrders` (boolean, default **false**). It
+    lives with the other location pickup controls on
+    `GET/PUT /location/{locationId}/pickup-settings` (MO-009, schema in
+    contracts/pickup.yaml, extended here as `PickupSettingsAutoAccept`) and
+    is also returned in the shop-config bootstrap as
+    `pickupSettings.autoAcceptOrders` (contracts/shop-config.yaml).
+
+    - `false`: new orders start as `pending` and wait for staff to accept or
+      decline. Asap orders nobody accepts within
+      `ORDER_ACCEPT_TIMEOUT_MINUTES` are cancelled with `no_response`.
+    - `true`: new orders are created directly as `confirmed`. The customer
+      gets the "Order accepted" push immediately; staff get an informational
+      `new_order_auto_accepted` push (no sound) instead of the action-needed
+      one.
+
+    Request/response rules on the pickup-settings endpoint:
+    - **GET** always includes `autoAcceptOrders` (false for locations that
+      never set it).
+    - **PUT** accepts `autoAcceptOrders` as an **optional** fourth field.
+      The other three stay required (full replace, as in MO-009), but an
+      omitted `autoAcceptOrders` keeps the stored value instead of resetting
+      it to false. This keeps older clients that only know the three
+      MO-009 fields from silently turning auto-accept off.
+    - A non-boolean value → 400 (`"autoAcceptOrders must be a boolean"`).
+    - Changing it affects only orders created afterwards.
+
+    Example GET response:
+    ```json
+    {
+      "locationId": "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d",
+      "busyModeEnabled": false,
+      "busyBufferMinutes": 10,
+      "pickupPausedUntil": null,
+      "isPaused": false,
+      "autoAcceptOrders": true
+    }
+    ```
+
+    Example PUT body (turn auto-accept on, keep busy mode off):
+    ```json
+    {
+      "busyModeEnabled": false,
+      "busyBufferMinutes": 10,
+      "pickupPausedUntil": null,
+      "autoAcceptOrders": true
+    }
+    ```
+
+    **Before production:** like the other owner endpoints, pickup-settings
+    has no staff authorization yet. Anyone could turn auto-accept on for a
+    location. Staff accounts + per-location authorization are required
+    before launch.
+  version: 1.2.0
 
 servers:
   - url: http://localhost:8080/api
@@ -811,6 +865,24 @@ components:
           description: Must be false (or omitted) until inclusive pricing is built
           example: false
 
+    # Order acceptance (MO-028)
+    PickupSettingsAutoAccept:
+      type: object
+      description: |
+        MO-028 extension to `PickupSettings` and `UpdatePickupSettingsRequest`
+        in contracts/pickup.yaml (`GET/PUT /location/{locationId}/pickup-settings`).
+        The full pickup-settings response is the pickup.yaml shape plus this
+        field. See "Order acceptance settings (MO-028)" above.
+      properties:
+        autoAcceptOrders:
+          type: boolean
+          default: false
+          description: |
+            When true, new orders at this location are created as `confirmed`
+            instead of `pending`. Always present in GET responses. Optional
+            on PUT; omitted = keep the stored value.
+          example: false
+
     # Error schema
     Error:
       type: object
@@ -852,6 +924,10 @@ components:
 #   - grocery_tax_rate_milli_percent INTEGER NOT NULL DEFAULT 0 (0–20000)
 #   - tax_included_in_prices BOOLEAN NOT NULL DEFAULT false
 #   - tax_settings_updated_at TIMESTAMP (nullable)
+#
+# locations table (MO-028 order acceptance):
+#   - auto_accept_orders BOOLEAN NOT NULL DEFAULT 0
+#     (read/written with busy_mode_enabled etc. in db/pickup.go)
 #
 # The existing locations.address column will be deprecated in favor of the structured fields.
 # The existing locations.metadata column can continue to store additional unstructured data.
