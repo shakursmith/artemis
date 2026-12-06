@@ -78,7 +78,30 @@ func (h *PickupHandler) HandleGetPickupSettings(w http.ResponseWriter, r *http.R
 		h.writeLocationError(w, locationID, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, settings.Response(h.Now()))
+	resp, err := h.withAutoAccept(settings)
+	if err != nil {
+		h.writeLocationError(w, locationID, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// pickupSettingsWithAutoAccept is the pickup-settings response plus the
+// MO-028 autoAcceptOrders field (contracts/store-info.yaml
+// PickupSettingsAutoAccept). Embedding flattens the MO-010 fields into the
+// same JSON object, so the shape is the pickup.yaml one plus one key.
+type pickupSettingsWithAutoAccept struct {
+	db.PickupSettingsResponse
+	AutoAcceptOrders bool `json:"autoAcceptOrders"`
+}
+
+// withAutoAccept builds the response, reading locations.auto_accept_orders.
+func (h *PickupHandler) withAutoAccept(settings *db.PickupSettings) (pickupSettingsWithAutoAccept, error) {
+	on, err := loadAutoAccept(h.DB, settings.LocationID)
+	if err != nil {
+		return pickupSettingsWithAutoAccept{}, err
+	}
+	return pickupSettingsWithAutoAccept{PickupSettingsResponse: settings.Response(h.Now()), AutoAcceptOrders: on}, nil
 }
 
 // HandleUpdatePickupSettings replaces a location's pickup settings.
@@ -133,6 +156,19 @@ func (h *PickupHandler) HandleUpdatePickupSettings(w http.ResponseWriter, r *htt
 		pausedUntil = &t
 	}
 
+	// autoAcceptOrders (MO-028) is optional: omitted keeps the stored value,
+	// so older clients that only know the three MO-010 fields can't turn
+	// auto-accept off by accident. Present must be a real boolean (not null).
+	var autoAccept *bool
+	if rawAuto, ok := raw["autoAcceptOrders"]; ok {
+		var v bool
+		if err := json.Unmarshal(rawAuto, &v); err != nil || isJSONNull(rawAuto) {
+			writeError(w, http.StatusBadRequest, "autoAcceptOrders must be a boolean")
+			return
+		}
+		autoAccept = &v
+	}
+
 	updated, err := db.UpdatePickupSettings(h.DB, db.PickupSettings{
 		LocationID:        locationID,
 		BusyModeEnabled:   busy,
@@ -143,9 +179,23 @@ func (h *PickupHandler) HandleUpdatePickupSettings(w http.ResponseWriter, r *htt
 		h.writeLocationError(w, locationID, err)
 		return
 	}
-	log.Printf("⏱️ Pickup settings updated for location %s (busy=%v buffer=%d paused=%v)",
-		locationID, updated.BusyModeEnabled, updated.BusyBufferMinutes, updated.IsPaused(h.Now()))
-	writeJSON(w, http.StatusOK, updated.Response(h.Now()))
+	// Separate write from UpdatePickupSettings (that helper only knows the
+	// MO-010 columns). The location was just found above, so this only
+	// fails on a DB error.
+	if autoAccept != nil {
+		if err := saveAutoAccept(h.DB, locationID, *autoAccept); err != nil {
+			h.writeLocationError(w, locationID, err)
+			return
+		}
+	}
+	resp, err := h.withAutoAccept(updated)
+	if err != nil {
+		h.writeLocationError(w, locationID, err)
+		return
+	}
+	log.Printf("⏱️ Pickup settings updated for location %s (busy=%v buffer=%d paused=%v autoAccept=%v)",
+		locationID, updated.BusyModeEnabled, updated.BusyBufferMinutes, updated.IsPaused(h.Now()), resp.AutoAcceptOrders)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // isJSONNull reports whether a raw JSON value is the literal null.

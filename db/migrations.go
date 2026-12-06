@@ -690,6 +690,21 @@ func RunMigrations(db *sql.DB) error {
 		`ALTER TABLE orders ADD COLUMN quote_id TEXT`,
 		// Per-line tax snapshot copied from the quote line (MO-019).
 		`ALTER TABLE order_line_items ADD COLUMN tax_minor_units INTEGER DEFAULT 0`,
+
+		// --- MO-029: order lifecycle (contracts/cart-checkout.yaml, MO-028) ---
+
+		// Why an order was cancelled (a reason code such as too_busy or
+		// no_response) and an optional staff note. Both stay NULL unless the
+		// order is cancelled; orders cancelled before this change keep NULL,
+		// which clients show as a generic "Cancelled". Codes are validated in
+		// handlers/order_lifecycle.go rather than a CHECK, so adding a code
+		// later doesn't need a table rebuild (SQLite can't ALTER a CHECK).
+		`ALTER TABLE orders ADD COLUMN status_reason TEXT`,
+		`ALTER TABLE orders ADD COLUMN status_note TEXT`,
+		// Auto-accept lives with the other pickup controls as a column on
+		// locations (MO-010's pattern). Default 0 = today's behavior: new
+		// orders start pending and wait for staff.
+		`ALTER TABLE locations ADD COLUMN auto_accept_orders BOOLEAN NOT NULL DEFAULT 0`,
 	}
 	for _, alter := range alterMigrations {
 		_, err := db.Exec(alter)

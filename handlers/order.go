@@ -38,11 +38,15 @@ type OrderHandler struct {
 	// now is overridable in tests (quote expiry, pickup validation and
 	// estimatedReadyAt); nil means time.Now.
 	now func() time.Time
+	// listeners get every order create / status change (MO-029). The SSE
+	// listener is registered by NewOrderHandler; MO-030 adds push via
+	// AddOrderEventListener. See order_lifecycle.go.
+	listeners []OrderEventListener
 }
 
 // NewOrderHandler creates a new order handler instance.
 func NewOrderHandler(database *sql.DB) *OrderHandler {
-	return &OrderHandler{
+	h := &OrderHandler{
 		DB:        database,
 		SSEBroker: NewSSEBroker(),
 		PaymentProviders: map[string]PaymentProvider{
@@ -51,6 +55,9 @@ func NewOrderHandler(database *sql.DB) *OrderHandler {
 		Tax: tax.NewManualRateProvider(),
 		now: time.Now,
 	}
+	// Kiosk SSE stream: same events as before MO-029, now via the hook.
+	h.AddOrderEventListener(sseOrderListener{h: h})
+	return h
 }
 
 // clock returns the current time (overridable in tests).
@@ -100,27 +107,35 @@ const (
 // line items (OrderWithItems in the contract). The kiosk live-order list and
 // SSE events use the same shape, so they show the tip too.
 type orderWithItemsResponse struct {
-	ID                  string                  `json:"id"`
-	CustomerID          string                  `json:"customerId"`
-	BusinessID          string                  `json:"businessId"`
-	LocationID          string                  `json:"locationId"`
-	OrderType           string                  `json:"orderType"`
-	RequestedPickupTime *string                 `json:"requestedPickupTime,omitempty"`
-	EstimatedReadyAt    *string                 `json:"estimatedReadyAt"` // asap only, null otherwise (MO-010)
-	Status              string                  `json:"status"`
-	SubtotalMinorUnits  int                     `json:"subtotalMinorUnits"`
-	TaxMinorUnits       int                     `json:"taxMinorUnits"`
-	TaxBreakdown        []taxBreakdownEntryResp `json:"taxBreakdown"`
-	TaxProvider         *string                 `json:"taxProvider"`
-	FeesMinorUnits      int                     `json:"feesMinorUnits"`
-	TipMinorUnits       int                     `json:"tipMinorUnits"`
-	TotalMinorUnits     int                     `json:"totalMinorUnits"`
-	CurrencyCode        string                  `json:"currencyCode"`
-	PaymentProvider     string                  `json:"paymentProvider"`
-	PaymentIntentID     string                  `json:"paymentIntentId"`
-	PaymentStatus       string                  `json:"paymentStatus"`
-	CreatedAt           string                  `json:"createdAt"`
-	UpdatedAt           string                  `json:"updatedAt"`
+	ID                  string  `json:"id"`
+	CustomerID          string  `json:"customerId"`
+	BusinessID          string  `json:"businessId"`
+	LocationID          string  `json:"locationId"`
+	OrderType           string  `json:"orderType"`
+	RequestedPickupTime *string `json:"requestedPickupTime,omitempty"`
+	EstimatedReadyAt    *string `json:"estimatedReadyAt"` // asap only, null otherwise (MO-010)
+	Status              string  `json:"status"`
+	// StatusReason / StatusNote say why an order was cancelled (MO-028).
+	// Both are always sent and are null unless status is cancelled.
+	StatusReason *string `json:"statusReason"`
+	StatusNote   *string `json:"statusNote"`
+	// CustomerFirstName is joined from customers at read time (MO-028).
+	// null when the customer blocked sharing with this business or has no
+	// name; the UI shows "Guest".
+	CustomerFirstName  *string                 `json:"customerFirstName"`
+	SubtotalMinorUnits int                     `json:"subtotalMinorUnits"`
+	TaxMinorUnits      int                     `json:"taxMinorUnits"`
+	TaxBreakdown       []taxBreakdownEntryResp `json:"taxBreakdown"`
+	TaxProvider        *string                 `json:"taxProvider"`
+	FeesMinorUnits     int                     `json:"feesMinorUnits"`
+	TipMinorUnits      int                     `json:"tipMinorUnits"`
+	TotalMinorUnits    int                     `json:"totalMinorUnits"`
+	CurrencyCode       string                  `json:"currencyCode"`
+	PaymentProvider    string                  `json:"paymentProvider"`
+	PaymentIntentID    string                  `json:"paymentIntentId"`
+	PaymentStatus      string                  `json:"paymentStatus"`
+	CreatedAt          string                  `json:"createdAt"`
+	UpdatedAt          string                  `json:"updatedAt"`
 	// StatusUpdatedAt is when the order last changed (MO-024). It's the same
 	// value as updatedAt; the Orders screen uses it for "Ready 5 min ago".
 	StatusUpdatedAt string `json:"statusUpdatedAt"`
@@ -379,6 +394,19 @@ func (h *OrderHandler) HandleCreateOrder(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Auto-accept (MO-028): with locations.auto_accept_orders on, the order
+	// skips pending and starts as confirmed (asap and order-ahead alike).
+	// Read once, at creation; flipping the setting later doesn't touch
+	// existing orders. If the read fails we fall back to pending — the safe
+	// default, since staff can still accept by hand.
+	initialStatus := statusPending
+	autoAccept, err := loadAutoAccept(h.DB, req.LocationID)
+	if err != nil {
+		log.Printf("⚠️ Failed to read auto-accept for location %s, creating order as pending: %v", req.LocationID, err)
+	} else if autoAccept {
+		initialStatus = statusConfirmed
+	}
+
 	// --- 4. Payment -------------------------------------------------------------
 	// Claim the quote atomically BEFORE charging, so two concurrent submits
 	// can't both pay. If anything after this fails, the claim is released so
@@ -432,7 +460,7 @@ func (h *OrderHandler) HandleCreateOrder(w http.ResponseWriter, r *http.Request)
 		OrderType:           req.OrderType,
 		RequestedPickupTime: requestedPickupTime,
 		EstimatedReadyAt:    estimatedReadyAt,
-		Status:              "pending",
+		Status:              initialStatus,
 		SubtotalMinorUnits:  quote.SubtotalMinorUnits,
 		TaxMinorUnits:       quote.TaxMinorUnits,
 		FeesMinorUnits:      quote.FeesMinorUnits,
@@ -480,7 +508,14 @@ func (h *OrderHandler) HandleCreateOrder(w http.ResponseWriter, r *http.Request)
 	// The new order's names aren't on the in-memory order; look them up so
 	// the confirmation screen matches what the Orders list shows later.
 	h.attachPlace(&resp)
-	h.broadcastOrderEvent(order.LocationID, "new_order", resp)
+	// One event for the new order. SSE sends new_order either way (the kiosk
+	// reads order.status); AutoAccepted tells listeners (MO-030 push) to
+	// treat it like a manual accept.
+	h.onOrderEvent(resp, OrderEvent{
+		Kind:         OrderEventCreated,
+		Actor:        ActorCustomer,
+		AutoAccepted: initialStatus == statusConfirmed,
+	})
 	writeJSON(w, http.StatusCreated, resp)
 }
 
@@ -989,18 +1024,22 @@ func (h *OrderHandler) HandleListLocationOrders(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, responsesOf(orders))
 }
 
-// orderPlace is the shop/location info shown on an order card.
+// orderPlace is the joined display info shown on an order card: the
+// shop/location names (MO-024) and the customer's first name (MO-028).
+// None of it is stored on the order row.
 type orderPlace struct {
-	BusinessName    string
-	LocationName    string
-	LocationAddress *string
+	BusinessName      string
+	LocationName      string
+	LocationAddress   *string
+	CustomerFirstName *string
 }
 
-// setPlace copies the shop/location names onto a response.
+// setPlace copies the joined names onto a response.
 func (resp *orderWithItemsResponse) setPlace(p orderPlace) {
 	resp.BusinessName = p.BusinessName
 	resp.LocationName = p.LocationName
 	resp.LocationAddress = p.LocationAddress
+	resp.CustomerFirstName = p.CustomerFirstName
 }
 
 // attachPlace looks up and sets the names for a response that was built
@@ -1008,20 +1047,28 @@ func (resp *orderWithItemsResponse) setPlace(p orderPlace) {
 // already exists, so a missing name must not turn into a 500.
 func (h *OrderHandler) attachPlace(resp *orderWithItemsResponse) {
 	var p orderPlace
-	var addr, street, street2, city, state, postal sql.NullString
+	var addr, street, street2, city, state, postal, firstName sql.NullString
+	// The order row already exists, so join from it: that lets us reuse
+	// customerFirstNameExpr (which needs `o` and `c`) unchanged.
 	err := h.DB.QueryRow(`
 		SELECT COALESCE(b.name, ''), COALESCE(l.name, ''),
-			l.address, l.street, l.street2, l.city, l.state, l.postal_code
-		FROM (SELECT 1) AS one
-		LEFT JOIN businesses b ON b.id = ?
-		LEFT JOIN locations l ON l.id = ?
-	`, resp.BusinessID, resp.LocationID).Scan(&p.BusinessName, &p.LocationName,
-		&addr, &street, &street2, &city, &state, &postal)
+			l.address, l.street, l.street2, l.city, l.state, l.postal_code,
+			`+customerFirstNameExpr+`
+		FROM orders o
+		LEFT JOIN businesses b ON b.id = o.business_id
+		LEFT JOIN locations l ON l.id = o.location_id
+		LEFT JOIN customers c ON c.id = o.customer_id
+		WHERE o.id = ?
+	`, resp.ID).Scan(&p.BusinessName, &p.LocationName,
+		&addr, &street, &street2, &city, &state, &postal, &firstName)
 	if err != nil {
-		log.Printf("⚠️ Order %s: failed to look up business/location names: %v", resp.ID, err)
+		log.Printf("⚠️ Order %s: failed to look up business/location/customer names: %v", resp.ID, err)
 		return
 	}
 	p.LocationAddress = formatLocationAddress(addr, street, street2, city, state, postal)
+	if firstName.Valid {
+		p.CustomerFirstName = &firstName.String
+	}
 	resp.setPlace(p)
 }
 
@@ -1064,10 +1111,31 @@ var orderSelectWithPlace = `
 	SELECT ` + qualifyColumns(orderColumns, "o") + `,
 		COALESCE(b.name, ''), COALESCE(l.name, ''),
 		l.address, l.street, l.street2, l.city, l.state, l.postal_code,
-		CAST(o.created_at AS TEXT)
+		CAST(o.created_at AS TEXT),
+		` + customerFirstNameExpr + `
 	FROM orders o
 	LEFT JOIN businesses b ON b.id = o.business_id
-	LEFT JOIN locations l ON l.id = o.location_id`
+	LEFT JOIN locations l ON l.id = o.location_id
+	LEFT JOIN customers c ON c.id = o.customer_id`
+
+// customerFirstNameExpr is the customerFirstName column (MO-028). It needs
+// `o` (orders) and `c` (LEFT JOIN customers) in scope and yields:
+//   - NULL when the customer's blocked_businesses JSON array contains the
+//     order's business (sharing turned off for that shop);
+//   - NULL when there's no customer row or the name is blank;
+//   - otherwise the trimmed first name.
+//
+// sharing_level is deliberately ignored: every level (minimal, standard,
+// full) includes the first name. json_valid guards json_each so one
+// malformed settings row can't make the whole order query fail.
+const customerFirstNameExpr = `CASE
+			WHEN EXISTS (
+				SELECT 1 FROM customer_sharing_settings css,
+					json_each(CASE WHEN json_valid(css.blocked_businesses) THEN css.blocked_businesses ELSE '[]' END) blocked
+				WHERE css.customer_id = o.customer_id AND blocked.value = o.business_id
+			) THEN NULL
+			ELSE NULLIF(TRIM(c.first_name), '')
+		END`
 
 // qualifyColumns prefixes each column in a comma-separated list with an
 // alias ("id, status" → "o.id, o.status"), so orderColumns can be reused in
@@ -1095,14 +1163,18 @@ func scanListedOrder(row interface {
 }) (*listedOrder, error) {
 	lo := &listedOrder{}
 	var addr, street, street2, city, state, postal sql.NullString
+	var firstName sql.NullString
 	extra := []interface{}{&lo.place.BusinessName, &lo.place.LocationName,
-		&addr, &street, &street2, &city, &state, &postal, &lo.createdAtRaw}
+		&addr, &street, &street2, &city, &state, &postal, &lo.createdAtRaw, &firstName}
 	order, err := (&OrderHandler{}).scanOrder(extraScanner{row: row, extra: extra})
 	if err != nil {
 		return nil, err
 	}
 	lo.order = order
 	lo.place.LocationAddress = formatLocationAddress(addr, street, street2, city, state, postal)
+	if firstName.Valid {
+		lo.place.CustomerFirstName = &firstName.String
+	}
 	return lo, nil
 }
 
@@ -1240,6 +1312,12 @@ func decodeOrdersCursor(s string) (*ordersCursor, error) {
 
 // HandleCancelOrder cancels an order (customer action).
 // PUT /api/order/{orderId}/cancel
+//
+// MO-028: takes no body; always records statusReason customer_request.
+// Only pending → cancelled and confirmed → cancelled are allowed for the
+// customer. Anything else (including an already-cancelled order — this
+// endpoint isn't idempotent) is 400 INVALID_TRANSITION with currentStatus;
+// 400 rather than 409 to stay compatible with existing clients.
 func (h *OrderHandler) HandleCancelOrder(w http.ResponseWriter, r *http.Request) {
 	orderID := r.PathValue("orderId")
 
@@ -1248,66 +1326,69 @@ func (h *OrderHandler) HandleCancelOrder(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Get order
-	order, lineItems, place, err := h.getOrderByID(orderID)
+	order, _, _, err := h.getOrderByID(orderID)
 	if err != nil {
-		if isNotFound(err) {
-			writeError(w, http.StatusNotFound, "Order not found")
-			return
-		}
-		log.Printf("❌ Failed to get order: %v", err)
-		writeError(w, http.StatusInternalServerError, "Failed to get order")
+		h.writeOrderLoadError(w, err)
 		return
 	}
 
-	// Check if order can be cancelled (only pending or confirmed)
-	if order.Status != "pending" && order.Status != "confirmed" {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("Cannot cancel order with status: %s", order.Status))
+	// The customer may cancel only before the shop starts making the order.
+	if order.Status != statusPending && order.Status != statusConfirmed {
+		writeCustomerCancelRejected(w, order.Status)
 		return
 	}
 
-	// Refund payment if captured
-	if order.PaymentStatus == "captured" {
-		provider, err := h.paymentProvider(order.PaymentProvider)
-		if err != nil {
-			log.Printf("❌ Failed to get payment provider: %v", err)
-			writeError(w, http.StatusInternalServerError, "Failed to process refund")
-			return
-		}
-
-		err = provider.RefundPayment(order.PaymentIntentID, order.TotalMinorUnits)
-		if err != nil {
-			log.Printf("❌ Failed to refund payment: %v", err)
-			writeError(w, http.StatusInternalServerError, "Failed to process refund")
-			return
-		}
-
-		order.PaymentStatus = "refunded"
-	}
-
-	// Update order status
-	order.Status = "cancelled"
-	order.UpdatedAt = time.Now().UTC()
-
-	updateQuery := `UPDATE orders SET status = ?, payment_status = ?, updated_at = ? WHERE id = ?`
-	_, err = h.DB.Exec(updateQuery, order.Status, order.PaymentStatus, order.UpdatedAt, order.ID)
-	if err != nil {
-		log.Printf("❌ Failed to update order status: %v", err)
+	reason := reasonCustomerRequest
+	refunded, err := h.applyStatusChange(order.ID, statusChange{From: order.Status, To: statusCancelled, Reason: &reason})
+	switch {
+	case errors.Is(err, errStatusChanged):
+		// Staff moved the order on (or it timed out) between our read and
+		// the update. Report what it is now.
+		writeCustomerCancelRejected(w, h.currentOrderStatus(order.ID))
+		return
+	case errors.Is(err, errRefundFailed):
+		writeError(w, http.StatusInternalServerError, "Failed to process refund")
+		return
+	case err != nil:
+		log.Printf("❌ Failed to cancel order %s: %v", order.ID, err)
 		writeError(w, http.StatusInternalServerError, "Failed to cancel order")
 		return
 	}
 
-	resp := h.buildOrderWithItemsResponse(order, lineItems)
-	resp.setPlace(place)
-
-	// Broadcast order_updated event to SSE clients
-	h.broadcastOrderEvent(order.LocationID, "order_updated", resp)
-
-	writeJSON(w, http.StatusOK, resp)
+	h.respondAfterStatusChange(w, order.ID, order.Status, ActorCustomer, refunded)
 }
 
-// HandleUpdateOrderStatus updates an order status (business action).
+// writeCustomerCancelRejected is the customer-cancel 400 (MO-028 adds code
+// and currentStatus; the status code stays 400 for compatibility).
+func writeCustomerCancelRejected(w http.ResponseWriter, current string) {
+	writeCodedError(w, http.StatusBadRequest, codeInvalidTransition,
+		fmt.Sprintf("Cannot cancel order with status: %s", current),
+		map[string]any{"currentStatus": current})
+}
+
+// updateOrderStatusRequest is UpdateOrderStatusRequest from the contract.
+// reason/note are pointers so "absent" and "empty" can be told apart.
+type updateOrderStatusRequest struct {
+	Status string  `json:"status"`
+	Reason *string `json:"reason"`
+	Note   *string `json:"note"`
+}
+
+// HandleUpdateOrderStatus moves an order through the lifecycle (business).
 // PUT /api/order/{orderId}/status
+//
+// Checks follow the contract's "Check order on PUT /order/{orderId}/status";
+// the first failure wins:
+//
+//  1. body → 400 INVALID_REQUEST / INVALID_STATUS / INVALID_REASON / NOTE_TOO_LONG
+//  2. order → 404 ORDER_NOT_FOUND
+//  3. same status as now → 200, order unchanged (no refund, no event; any
+//     reason/note in the body is ignored)
+//  4. transition → 409 INVALID_TRANSITION (+ currentStatus)
+//  5. cancel rules → 422 NOTE_REQUIRED (REASON_REQUIRED next release; this
+//     release a missing reason defaults to `other` + Deprecation: true)
+//  6. refund (cancel of a captured payment) → 500 on failure, status unchanged
+//  7. save, fire the order event (SSE today, push in MO-030), 200
 func (h *OrderHandler) HandleUpdateOrderStatus(w http.ResponseWriter, r *http.Request) {
 	orderID := r.PathValue("orderId")
 
@@ -1316,83 +1397,131 @@ func (h *OrderHandler) HandleUpdateOrderStatus(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// Parse request body
-	var req struct {
-		Status string `json:"status"`
-	}
+	// --- 1. Body ---------------------------------------------------------------
+	var req updateOrderStatusRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "Invalid request body")
+		writeCodedError(w, http.StatusBadRequest, codeInvalidRequest, "Invalid request body", nil)
+		return
+	}
+	if !isRequestableStatus(req.Status) {
+		writeCodedError(w, http.StatusBadRequest, codeInvalidStatus, "Invalid status", nil)
+		return
+	}
+	reasonIn, oerr := parseStatusReason(req.Reason, req.Note)
+	if oerr != nil {
+		oerr.write(w)
 		return
 	}
 
-	// Validate status
-	validStatuses := map[string]bool{
-		"confirmed": true,
-		"preparing": true,
-		"ready":     true,
-		"completed": true,
-		"cancelled": true,
-	}
-	if !validStatuses[req.Status] {
-		writeError(w, http.StatusBadRequest, "Invalid status")
-		return
-	}
-
-	// Get order
+	// --- 2. Order ----------------------------------------------------------------
 	order, lineItems, place, err := h.getOrderByID(orderID)
 	if err != nil {
-		if isNotFound(err) {
-			writeError(w, http.StatusNotFound, "Order not found")
-			return
-		}
-		log.Printf("❌ Failed to get order: %v", err)
-		writeError(w, http.StatusInternalServerError, "Failed to get order")
+		h.writeOrderLoadError(w, err)
 		return
 	}
 
-	// Validate status transition (simplified - could be more strict)
-	if order.Status == "completed" {
-		writeError(w, http.StatusBadRequest, "Cannot change status of completed order")
+	// --- 3. Idempotent re-send -----------------------------------------------------
+	if order.Status == req.Status {
+		resp := h.buildOrderWithItemsResponse(order, lineItems)
+		resp.setPlace(place)
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 
-	// If cancelling and payment was captured, refund
-	if req.Status == "cancelled" && order.PaymentStatus == "captured" {
-		provider, err := h.paymentProvider(order.PaymentProvider)
-		if err != nil {
-			log.Printf("❌ Failed to get payment provider: %v", err)
-			writeError(w, http.StatusInternalServerError, "Failed to process refund")
-			return
-		}
-
-		err = provider.RefundPayment(order.PaymentIntentID, order.TotalMinorUnits)
-		if err != nil {
-			log.Printf("❌ Failed to refund payment: %v", err)
-			writeError(w, http.StatusInternalServerError, "Failed to process refund")
-			return
-		}
-
-		order.PaymentStatus = "refunded"
+	// --- 4. Transition ---------------------------------------------------------------
+	if !canTransition(order.Status, req.Status) {
+		writeInvalidTransition(w, order.Status, req.Status)
+		return
 	}
 
-	// Update order status
-	order.Status = req.Status
-	order.UpdatedAt = time.Now().UTC()
+	// --- 5. Cancel rules ---------------------------------------------------------------
+	change := statusChange{From: order.Status, To: req.Status}
+	if req.Status == statusCancelled {
+		reason, note, defaulted, oerr := cancelReasonRules(reasonIn)
+		if oerr != nil {
+			oerr.write(w)
+			return
+		}
+		if defaulted {
+			// One-release fallback for clients that don't send reasons yet.
+			w.Header().Set("Deprecation", "true")
+			log.Printf("⚠️ DEPRECATED: cancel of order %s without reason — stored as 'other'", order.ID)
+		}
+		change.Reason, change.Note = &reason, note
+	}
+	// Non-cancel transitions: reason/note were validated in step 1 but
+	// aren't stored (statusReason stays null), per the contract.
 
-	updateQuery := `UPDATE orders SET status = ?, payment_status = ?, updated_at = ? WHERE id = ?`
-	_, err = h.DB.Exec(updateQuery, order.Status, order.PaymentStatus, order.UpdatedAt, order.ID)
-	if err != nil {
-		log.Printf("❌ Failed to update order status: %v", err)
+	// --- 6 + 7. Refund + save as one unit, then events -------------------------------------
+	refunded, err := h.applyStatusChange(order.ID, change)
+	switch {
+	case errors.Is(err, errStatusChanged):
+		// Lost a race (customer cancelled / timeout fired / another tap).
+		current := h.currentOrderStatus(order.ID)
+		if current == req.Status {
+			// Someone else already made the same change — that's the
+			// idempotent case, so answer 200 with the order as it is.
+			h.respondWithOrder(w, order.ID)
+			return
+		}
+		writeInvalidTransition(w, current, req.Status)
+		return
+	case errors.Is(err, errRefundFailed):
+		writeError(w, http.StatusInternalServerError, "Failed to process refund")
+		return
+	case err != nil:
+		log.Printf("❌ Failed to update order %s status: %v", order.ID, err)
 		writeError(w, http.StatusInternalServerError, "Failed to update order status")
 		return
 	}
 
+	h.respondAfterStatusChange(w, order.ID, order.Status, ActorBusiness, refunded)
+}
+
+// writeInvalidTransition is the 409 for a disallowed status change.
+func writeInvalidTransition(w http.ResponseWriter, current, requested string) {
+	writeCodedError(w, http.StatusConflict, codeInvalidTransition,
+		fmt.Sprintf("Cannot change order from %s to %s", current, requested),
+		map[string]any{"currentStatus": current})
+}
+
+// writeOrderLoadError maps a getOrderByID error to 404 ORDER_NOT_FOUND / 500.
+func (h *OrderHandler) writeOrderLoadError(w http.ResponseWriter, err error) {
+	if isNotFound(err) {
+		writeCodedError(w, http.StatusNotFound, codeOrderNotFound, "Order not found", nil)
+		return
+	}
+	log.Printf("❌ Failed to get order: %v", err)
+	writeError(w, http.StatusInternalServerError, "Failed to get order")
+}
+
+// respondAfterStatusChange reloads the saved order (so the response carries
+// exactly what's stored: statusReason, statusNote, updatedAt, …), fires the
+// status_changed event, and writes 200.
+func (h *OrderHandler) respondAfterStatusChange(w http.ResponseWriter, orderID, previous, actor string, refunded bool) {
+	order, lineItems, place, err := h.getOrderByID(orderID)
+	if err != nil {
+		// The change is saved; we just can't show it. 500 so the client
+		// refetches rather than trusting a stale view.
+		log.Printf("❌ Order %s: status saved but reload failed: %v", orderID, err)
+		writeError(w, http.StatusInternalServerError, "Failed to load updated order")
+		return
+	}
 	resp := h.buildOrderWithItemsResponse(order, lineItems)
 	resp.setPlace(place)
+	h.onOrderEvent(resp, OrderEvent{Kind: OrderEventStatusChanged, PreviousStatus: previous, Actor: actor, Refunded: refunded})
+	writeJSON(w, http.StatusOK, resp)
+}
 
-	// Broadcast order_updated event to SSE clients
-	h.broadcastOrderEvent(order.LocationID, "order_updated", resp)
-
+// respondWithOrder writes the current order with 200 and no event.
+func (h *OrderHandler) respondWithOrder(w http.ResponseWriter, orderID string) {
+	order, lineItems, place, err := h.getOrderByID(orderID)
+	if err != nil {
+		h.writeOrderLoadError(w, err)
+		return
+	}
+	resp := h.buildOrderWithItemsResponse(order, lineItems)
+	resp.setPlace(place)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -1555,7 +1684,8 @@ func (h *OrderHandler) getOrderByID(orderID string) (*db.Order, []orderLineItemR
 const orderColumns = `id, customer_id, business_id, location_id, order_type, requested_pickup_time, estimated_ready_at, status,
 			subtotal_minor_units, tax_minor_units, fees_minor_units, tip_minor_units, total_minor_units,
 			tax_breakdown, tax_provider, quote_id, currency_code,
-			payment_provider, payment_intent_id, payment_status, created_at, updated_at`
+			payment_provider, payment_intent_id, payment_status, created_at, updated_at,
+			status_reason, status_note`
 
 // scanOrder scans an order from a database row.
 func (h *OrderHandler) scanOrder(row interface {
@@ -1563,7 +1693,7 @@ func (h *OrderHandler) scanOrder(row interface {
 }) (*db.Order, error) {
 	var order db.Order
 	var requestedPickupTime, estimatedReadyAt sql.NullTime
-	var breakdown, taxProvider, quoteID sql.NullString
+	var breakdown, taxProvider, quoteID, statusReason, statusNote sql.NullString
 
 	// Column order must match orderColumns.
 	err := row.Scan(
@@ -1574,6 +1704,7 @@ func (h *OrderHandler) scanOrder(row interface {
 		&breakdown, &taxProvider, &quoteID,
 		&order.CurrencyCode, &order.PaymentProvider, &order.PaymentIntentID,
 		&order.PaymentStatus, &order.CreatedAt, &order.UpdatedAt,
+		&statusReason, &statusNote,
 	)
 	if err != nil {
 		return nil, err
@@ -1595,6 +1726,13 @@ func (h *OrderHandler) scanOrder(row interface {
 	}
 	if quoteID.Valid {
 		order.QuoteID = &quoteID.String
+	}
+	// MO-028: null unless cancelled (and null for pre-MO-028 cancels).
+	if statusReason.Valid {
+		order.StatusReason = &statusReason.String
+	}
+	if statusNote.Valid {
+		order.StatusNote = &statusNote.String
 	}
 
 	return &order, nil
@@ -1707,6 +1845,8 @@ func (h *OrderHandler) buildOrderWithItemsResponse(order *db.Order, lineItems []
 		RequestedPickupTime: requestedPickupTime,
 		EstimatedReadyAt:    formatUTCPtr(order.EstimatedReadyAt),
 		Status:              order.Status,
+		StatusReason:        order.StatusReason,
+		StatusNote:          order.StatusNote,
 		SubtotalMinorUnits:  order.SubtotalMinorUnits,
 		TaxMinorUnits:       order.TaxMinorUnits,
 		TaxBreakdown:        breakdown,
