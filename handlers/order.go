@@ -1,23 +1,37 @@
 package handlers
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/pantheon/artemis/db"
+	"github.com/pantheon/artemis/tax"
 )
 
 // OrderHandler handles all order-related HTTP requests.
 type OrderHandler struct {
-	DB               *sql.DB
-	SSEBroker        *SSEBroker
+	DB        *sql.DB
+	SSEBroker *SSEBroker
+	// PaymentProviders are looked up by the request's paymentProvider name
+	// first; names not in the map fall back to GetPaymentProvider. Tests put
+	// a recording provider here to check the charged amount.
 	PaymentProviders map[string]PaymentProvider
+	// Tax prices carts on the deprecated no-quoteId path (it builds a fresh
+	// quote internally) and records Stripe tax transactions after payment.
+	// Defaults to the manual provider; main.go should set it to the same
+	// provider the quote handler uses.
+	Tax tax.TaxProvider
+	// now is overridable in tests (quote expiry); nil means time.Now.
+	now func() time.Time
 }
 
 // NewOrderHandler creates a new order handler instance.
@@ -28,41 +42,92 @@ func NewOrderHandler(database *sql.DB) *OrderHandler {
 		PaymentProviders: map[string]PaymentProvider{
 			"stub": NewStubProvider(),
 		},
+		Tax: tax.NewManualRateProvider(),
+		now: time.Now,
 	}
 }
 
-// orderWithItemsResponse is the API response shape for an order with nested line items.
+// clock returns the current time (overridable in tests).
+func (h *OrderHandler) clock() time.Time {
+	if h.now == nil {
+		return time.Now()
+	}
+	return h.now()
+}
+
+// taxProvider returns the configured TaxProvider, defaulting to manual.
+func (h *OrderHandler) taxProvider() tax.TaxProvider {
+	if h.Tax == nil {
+		return tax.NewManualRateProvider()
+	}
+	return h.Tax
+}
+
+// paymentProvider resolves a payment provider by name: the handler's own map
+// first (so tests / future wiring can inject one), then the global factory.
+func (h *OrderHandler) paymentProvider(name string) (PaymentProvider, error) {
+	if p, ok := h.PaymentProviders[name]; ok && p != nil {
+		return p, nil
+	}
+	return GetPaymentProvider(name)
+}
+
+// TaxTransactionRecorder is implemented by tax providers that must be told
+// when a sale is final (Stripe Tax: "create a tax transaction from a
+// calculation", reference = order ID, so the sale is included in filings).
+// The manual provider doesn't implement it, so recording is a no-op there.
+type TaxTransactionRecorder interface {
+	RecordTransaction(ctx context.Context, calculationID, reference string) error
+}
+
+// Order-creation error codes (contracts/cart-checkout.yaml, "Error codes").
+// Shared codes (INVALID_REQUEST, CART_NOT_FOUND, CART_EMPTY, …) are declared
+// in checkout_quote.go.
+const (
+	codeTipInvalid        = "TIP_INVALID"
+	codeQuoteCartMismatch = "QUOTE_CART_MISMATCH"
+	codeQuoteStale        = "QUOTE_STALE"
+	codeQuoteAlreadyUsed  = "QUOTE_ALREADY_USED"
+)
+
+// orderWithItemsResponse is the API response shape for an order with nested
+// line items (OrderWithItems in the contract). The kiosk live-order list and
+// SSE events use the same shape, so they show the tip too.
 type orderWithItemsResponse struct {
-	ID                  string                `json:"id"`
-	CustomerID          string                `json:"customerId"`
-	BusinessID          string                `json:"businessId"`
-	LocationID          string                `json:"locationId"`
-	OrderType           string                `json:"orderType"`
-	RequestedPickupTime *string               `json:"requestedPickupTime,omitempty"`
-	Status              string                `json:"status"`
-	SubtotalMinorUnits  int                   `json:"subtotalMinorUnits"`
-	TaxMinorUnits       int                   `json:"taxMinorUnits"`
-	TotalMinorUnits     int                   `json:"totalMinorUnits"`
-	CurrencyCode        string                `json:"currencyCode"`
-	PaymentProvider     string                `json:"paymentProvider"`
-	PaymentIntentID     string                `json:"paymentIntentId"`
-	PaymentStatus       string                `json:"paymentStatus"`
-	CreatedAt           string                `json:"createdAt"`
-	UpdatedAt           string                `json:"updatedAt"`
-	LineItems           []orderLineItemResp   `json:"lineItems"`
+	ID                  string                  `json:"id"`
+	CustomerID          string                  `json:"customerId"`
+	BusinessID          string                  `json:"businessId"`
+	LocationID          string                  `json:"locationId"`
+	OrderType           string                  `json:"orderType"`
+	RequestedPickupTime *string                 `json:"requestedPickupTime,omitempty"`
+	Status              string                  `json:"status"`
+	SubtotalMinorUnits  int                     `json:"subtotalMinorUnits"`
+	TaxMinorUnits       int                     `json:"taxMinorUnits"`
+	TaxBreakdown        []taxBreakdownEntryResp `json:"taxBreakdown"`
+	TaxProvider         *string                 `json:"taxProvider"`
+	FeesMinorUnits      int                     `json:"feesMinorUnits"`
+	TipMinorUnits       int                     `json:"tipMinorUnits"`
+	TotalMinorUnits     int                     `json:"totalMinorUnits"`
+	CurrencyCode        string                  `json:"currencyCode"`
+	PaymentProvider     string                  `json:"paymentProvider"`
+	PaymentIntentID     string                  `json:"paymentIntentId"`
+	PaymentStatus       string                  `json:"paymentStatus"`
+	CreatedAt           string                  `json:"createdAt"`
+	UpdatedAt           string                  `json:"updatedAt"`
+	LineItems           []orderLineItemResp     `json:"lineItems"`
 }
 
 // orderLineItemResp is the API response shape for an order line item.
 type orderLineItemResp struct {
-	ID                     string               `json:"id"`
-	OrderID                string               `json:"orderId"`
-	ItemID                 string               `json:"itemId"`
-	ItemName               string               `json:"itemName"`
-	ItemPriceMinorUnits    int                  `json:"itemPriceMinorUnits"`
-	Quantity               int                  `json:"quantity"`
-	Modifiers              []orderModifierResp  `json:"modifiers"`
+	ID                      string              `json:"id"`
+	OrderID                 string              `json:"orderId"`
+	ItemID                  string              `json:"itemId"`
+	ItemName                string              `json:"itemName"`
+	ItemPriceMinorUnits     int                 `json:"itemPriceMinorUnits"`
+	Quantity                int                 `json:"quantity"`
+	Modifiers               []orderModifierResp `json:"modifiers"`
 	LineItemTotalMinorUnits int                 `json:"lineItemTotalMinorUnits"`
-	CreatedAt              string               `json:"createdAt"`
+	CreatedAt               string              `json:"createdAt"`
 }
 
 // orderModifierResp is the API response shape for an order modifier.
@@ -72,134 +137,121 @@ type orderModifierResp struct {
 	PriceAdjustmentMinorUnits int    `json:"priceAdjustmentMinorUnits"`
 }
 
-// HandleCreateOrder creates an order from a cart.
+// createOrderRequest is CreateOrderRequest from the contract.
+type createOrderRequest struct {
+	CartID              string  `json:"cartId"`
+	LocationID          string  `json:"locationId"`
+	OrderType           string  `json:"orderType"`
+	RequestedPickupTime *string `json:"requestedPickupTime,omitempty"`
+	PaymentProvider     string  `json:"paymentProvider"`
+	PaymentIntentID     *string `json:"paymentIntentId,omitempty"`
+	// QuoteID is optional for one release (deprecated when omitted).
+	QuoteID *string `json:"quoteId,omitempty"`
+	// TipMinorUnits is decoded as a json.Number so a non-integer tip (1.5)
+	// becomes 400 TIP_INVALID instead of a generic "invalid body".
+	TipMinorUnits *json.Number `json:"tipMinorUnits,omitempty"`
+}
+
+// parseTip validates the tip's shape: absent = 0, otherwise a non-negative
+// integer. The upper bound needs the subtotal and is checked after the quote.
+func parseTip(n *json.Number) (int, bool) {
+	if n == nil {
+		return 0, true
+	}
+	v, err := n.Int64()
+	if err != nil || v < 0 || v > 1<<31 {
+		return 0, false
+	}
+	return int(v), true
+}
+
+// maxTipFor is the contract's tip limit: max(subtotal, $100.00).
+func maxTipFor(subtotal int) int {
+	return max(subtotal, minMaxTipMinor)
+}
+
+// storedQuote is a checkout_quotes row, decoded.
+type storedQuote struct {
+	ID                       string
+	CartID                   string
+	LocationID               string
+	CartFingerprint          string
+	CurrencyCode             string
+	SubtotalMinorUnits       int
+	TaxMinorUnits            int
+	FeesMinorUnits           int
+	TotalBeforeTipMinorUnits int
+	Lines                    []quoteLineResp
+	TaxBreakdown             []taxBreakdownEntryResp
+	TaxProvider              string
+	CalculationID            string
+	ExpiresAt                time.Time
+	UsedAt                   *time.Time
+}
+
+// orderError is a coded HTTP error produced by one of the create-order steps.
+type orderError struct {
+	status int
+	code   string // "" = plain {"error": msg} (e.g. 500s, the legacy pickup-time 400)
+	msg    string
+	extra  map[string]any
+}
+
+func (e *orderError) write(w http.ResponseWriter) {
+	if e.code == "" {
+		writeError(w, e.status, e.msg)
+		return
+	}
+	writeCodedError(w, e.status, e.code, e.msg, e.extra)
+}
+
+// HandleCreateOrder creates an order from a cart and charges for it.
 // POST /api/orders
+//
+// The order is priced from a checkout quote (POST /api/cart/{cartId}/quote):
+// subtotal, tax, breakdown and fees come from the quote, and
+//
+//	totalMinorUnits = quote.totalBeforeTipMinorUnits + tipMinorUnits
+//
+// is exactly what the payment intent is created for. Checks follow the
+// contract's "Check order on POST /orders"; the first failure wins:
+//
+//  1. request shape          → 400 INVALID_REQUEST / TIP_INVALID (negative,
+//     not an integer) / plain 400 for a bad requestedPickupTime
+//  2. cart                   → 404 CART_NOT_FOUND, 422 CART_EMPTY
+//  3. quote                  → 400 QUOTE_CART_MISMATCH, 409 QUOTE_STALE,
+//     409 QUOTE_ALREADY_USED; then the tip upper bound → 400 TIP_INVALID
+//     (deprecated no-quoteId path: 409 CART_HAS_UNAVAILABLE_ITEMS, 502 TAX_UNAVAILABLE)
+//  4. payment, persist, mark the quote used, clear the cart
+//
+// Nothing is charged and the quote is not consumed when steps 1–3 fail.
 func (h *OrderHandler) HandleCreateOrder(w http.ResponseWriter, r *http.Request) {
-	// Parse request body
-	var req struct {
-		CartID              string  `json:"cartId"`
-		LocationID          string  `json:"locationId"`
-		OrderType           string  `json:"orderType"`
-		RequestedPickupTime *string `json:"requestedPickupTime,omitempty"`
-		PaymentProvider     string  `json:"paymentProvider"`
-		PaymentIntentID     *string `json:"paymentIntentId,omitempty"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "Invalid request body")
+	// --- 1. Request shape ---------------------------------------------------
+	var req createOrderRequest
+	dec := json.NewDecoder(r.Body)
+	dec.UseNumber()
+	if err := dec.Decode(&req); err != nil {
+		writeCodedError(w, http.StatusBadRequest, codeInvalidRequest, "Invalid request body", nil)
 		return
 	}
 
-	// Validate request
 	if req.CartID == "" || req.LocationID == "" || req.OrderType == "" || req.PaymentProvider == "" {
-		writeError(w, http.StatusBadRequest, "cartId, locationId, orderType, and paymentProvider are required")
+		writeCodedError(w, http.StatusBadRequest, codeInvalidRequest, "cartId, locationId, orderType, and paymentProvider are required", nil)
 		return
 	}
-
 	if req.OrderType != "order-ahead" && req.OrderType != "asap" {
-		writeError(w, http.StatusBadRequest, "orderType must be 'order-ahead' or 'asap'")
+		writeCodedError(w, http.StatusBadRequest, codeInvalidRequest, "orderType must be 'order-ahead' or 'asap'", nil)
 		return
 	}
 
-	if req.OrderType == "order-ahead" && req.RequestedPickupTime == nil {
-		writeError(w, http.StatusBadRequest, "requestedPickupTime is required for order-ahead orders")
-		return
-	}
-
-	// Get cart with line items
-	cartHandler := NewCartHandler(h.DB)
-	cart, err := cartHandler.getCartByID(req.CartID)
-	if err != nil {
-		if isNotFound(err) {
-			writeError(w, http.StatusNotFound, "Cart not found")
-			return
-		}
-		log.Printf("❌ Failed to get cart: %v", err)
-		writeError(w, http.StatusInternalServerError, "Failed to get cart")
-		return
-	}
-
-	// Get cart line items
-	cartLineItems, err := cartHandler.getLineItemsByCartID(cart.ID)
-	if err != nil {
-		log.Printf("❌ Failed to get cart line items: %v", err)
-		writeError(w, http.StatusInternalServerError, "Failed to get cart line items")
-		return
-	}
-
-	if len(cartLineItems) == 0 {
-		writeError(w, http.StatusBadRequest, "Cart is empty")
-		return
-	}
-
-	// Calculate order totals by fetching item prices and modifier adjustments
-	subtotal := 0
-	for _, lineItem := range cartLineItems {
-		// Fetch item price from catalog
-		var itemPrice int
-		err := h.DB.QueryRow("SELECT price_minor_units FROM items WHERE id = ?", lineItem.ItemID).Scan(&itemPrice)
-		if err != nil {
-			log.Printf("❌ Failed to get item price: %v", err)
-			writeError(w, http.StatusInternalServerError, "Failed to calculate order total")
-			return
-		}
-
-		lineTotal := itemPrice
-
-		// Add modifier adjustments
-		for _, mod := range lineItem.Modifiers {
-			var modPrice int
-			err := h.DB.QueryRow("SELECT price_adjustment_minor_units FROM modifiers WHERE id = ?", mod.ModifierID).Scan(&modPrice)
-			if err != nil {
-				log.Printf("❌ Failed to get modifier price: %v", err)
-				writeError(w, http.StatusInternalServerError, "Failed to calculate order total")
-				return
-			}
-			lineTotal += modPrice
-		}
-
-		subtotal += lineTotal * lineItem.Quantity
-	}
-
-	// Calculate tax (simplified: 9% for now, should be configurable per location)
-	tax := int(float64(subtotal) * 0.09)
-	total := subtotal + tax
-
-	// Get payment provider
-	provider, err := GetPaymentProvider(req.PaymentProvider)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("Invalid payment provider: %v", err))
-		return
-	}
-
-	// Create or use provided payment intent
-	var paymentIntentID string
-	if req.PaymentIntentID != nil && *req.PaymentIntentID != "" {
-		paymentIntentID = *req.PaymentIntentID
-	} else {
-		metadata := map[string]string{
-			"cart_id":     cart.ID,
-			"customer_id": cart.CustomerID,
-			"business_id": cart.BusinessID,
-		}
-		paymentIntentID, err = provider.CreatePaymentIntent(total, "USD", metadata)
-		if err != nil {
-			log.Printf("❌ Failed to create payment intent: %v", err)
-			writeError(w, http.StatusBadRequest, "Payment failed")
-			return
-		}
-	}
-
-	// Capture payment
-	err = provider.CapturePayment(paymentIntentID)
-	if err != nil {
-		log.Printf("❌ Failed to capture payment: %v", err)
-		writeError(w, http.StatusBadRequest, "Payment failed")
-		return
-	}
-
-	// Parse requested pickup time if provided
+	// requestedPickupTime: required and RFC 3339 for order-ahead (plain 400,
+	// no code — unchanged from before), ignored for asap per the contract.
 	var requestedPickupTime *time.Time
-	if req.RequestedPickupTime != nil {
+	if req.OrderType == "order-ahead" {
+		if req.RequestedPickupTime == nil {
+			writeError(w, http.StatusBadRequest, "requestedPickupTime is required for order-ahead orders")
+			return
+		}
 		t, err := time.Parse(time.RFC3339, *req.RequestedPickupTime)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid requestedPickupTime format, must be RFC3339")
@@ -208,7 +260,140 @@ func (h *OrderHandler) HandleCreateOrder(w http.ResponseWriter, r *http.Request)
 		requestedPickupTime = &t
 	}
 
-	// Create order
+	provider, err := h.paymentProvider(req.PaymentProvider)
+	if err != nil {
+		writeCodedError(w, http.StatusBadRequest, codeInvalidRequest, fmt.Sprintf("Invalid payment provider: %v", err), nil)
+		return
+	}
+
+	tip, ok := parseTip(req.TipMinorUnits)
+	if !ok {
+		writeCodedError(w, http.StatusBadRequest, codeTipInvalid, "tipMinorUnits must be a non-negative integer", nil)
+		return
+	}
+
+	quoteID := ""
+	if req.QuoteID != nil {
+		quoteID = strings.TrimSpace(*req.QuoteID)
+	}
+
+	// Double submit: the first order deleted the cart (and with it the quote
+	// row, via ON DELETE CASCADE), so the cart check below would say 404.
+	// orders.quote_id remembers which quotes were spent, so answer with the
+	// precise QUOTE_ALREADY_USED instead.
+	if quoteID != "" {
+		if used, err := h.orderExistsForQuote(quoteID); err != nil {
+			log.Printf("❌ Failed to check quote usage: %v", err)
+			writeError(w, http.StatusInternalServerError, "Failed to create order")
+			return
+		} else if used {
+			writeCodedError(w, http.StatusConflict, codeQuoteAlreadyUsed, "An order was already placed with this quote", nil)
+			return
+		}
+	}
+
+	// --- 2. Cart --------------------------------------------------------------
+	carts := NewCartHandler(h.DB)
+	cart, err := carts.getCartByID(req.CartID)
+	if err != nil {
+		if isNotFound(err) {
+			writeCodedError(w, http.StatusNotFound, codeCartNotFound, "Cart not found", nil)
+			return
+		}
+		log.Printf("❌ Failed to get cart: %v", err)
+		writeError(w, http.StatusInternalServerError, "Failed to get cart")
+		return
+	}
+	lines, err := carts.getLineItemsByCartID(cart.ID)
+	if err != nil {
+		log.Printf("❌ Failed to get cart line items: %v", err)
+		writeError(w, http.StatusInternalServerError, "Failed to get cart line items")
+		return
+	}
+	if len(lines) == 0 {
+		writeCodedError(w, http.StatusUnprocessableEntity, codeCartEmpty, "Cart is empty", nil)
+		return
+	}
+	categories, err := lineTaxCategories(h.DB, cart.ID)
+	if err != nil {
+		log.Printf("❌ Failed to load cart tax categories: %v", err)
+		writeError(w, http.StatusInternalServerError, "Failed to get cart line items")
+		return
+	}
+
+	// --- 3. Quote -------------------------------------------------------------
+	var quote *storedQuote
+	var qerr *orderError
+	if quoteID != "" {
+		quote, qerr = h.loadAndCheckQuote(quoteID, cart.ID, req.LocationID, lines, categories)
+	} else {
+		// Deprecated path (one release): price the cart now with the same
+		// TaxProvider and rounding as a real quote. The header lets us find
+		// old clients in logs.
+		w.Header().Set("Deprecation", "true")
+		log.Printf("⚠️ DEPRECATED: POST /api/orders without quoteId (cart %s) — building a quote server-side", cart.ID)
+		quote, qerr = h.quoteCartNow(r.Context(), cart, req.LocationID, lines, categories)
+	}
+	if qerr != nil {
+		qerr.write(w)
+		return
+	}
+
+	if maxTip := maxTipFor(quote.SubtotalMinorUnits); tip > maxTip {
+		writeCodedError(w, http.StatusBadRequest, codeTipInvalid,
+			fmt.Sprintf("tipMinorUnits must be between 0 and %d", maxTip), nil)
+		return
+	}
+
+	// The only place the charged amount is computed. Everything else in it
+	// (subtotal + tax + fees) was fixed by the quote.
+	total := quote.TotalBeforeTipMinorUnits + tip
+
+	// --- 4. Payment -------------------------------------------------------------
+	// Claim the quote atomically BEFORE charging, so two concurrent submits
+	// can't both pay. If anything after this fails, the claim is released so
+	// the customer can retry with the same quote (contract: a failed request
+	// never consumes the quote).
+	claimed, err := h.claimQuote(quote.ID)
+	if err != nil {
+		log.Printf("❌ Failed to claim quote %s: %v", quote.ID, err)
+		writeError(w, http.StatusInternalServerError, "Failed to create order")
+		return
+	}
+	if !claimed {
+		writeCodedError(w, http.StatusConflict, codeQuoteAlreadyUsed, "An order was already placed with this quote", nil)
+		return
+	}
+
+	var paymentIntentID string
+	if req.PaymentIntentID != nil && *req.PaymentIntentID != "" {
+		paymentIntentID = *req.PaymentIntentID
+	} else {
+		metadata := map[string]string{
+			"cart_id":     cart.ID,
+			"customer_id": cart.CustomerID,
+			"business_id": cart.BusinessID,
+			"quote_id":    quote.ID,
+		}
+		paymentIntentID, err = provider.CreatePaymentIntent(total, quote.CurrencyCode, metadata)
+		if err != nil {
+			log.Printf("❌ Failed to create payment intent: %v", err)
+			h.releaseQuote(quote.ID)
+			writeError(w, http.StatusBadRequest, "Payment failed")
+			return
+		}
+	}
+	if err := provider.CapturePayment(paymentIntentID); err != nil {
+		log.Printf("❌ Failed to capture payment: %v", err)
+		h.releaseQuote(quote.ID)
+		writeError(w, http.StatusBadRequest, "Payment failed")
+		return
+	}
+
+	// --- 5. Persist ---------------------------------------------------------------
+	breakdownJSON, _ := json.Marshal(quote.TaxBreakdown) // plain structs; can't fail
+	now := time.Now().UTC()
+	taxProviderName := quote.TaxProvider
 	order := &db.Order{
 		ID:                  uuid.NewString(),
 		CustomerID:          cart.CustomerID,
@@ -217,147 +402,313 @@ func (h *OrderHandler) HandleCreateOrder(w http.ResponseWriter, r *http.Request)
 		OrderType:           req.OrderType,
 		RequestedPickupTime: requestedPickupTime,
 		Status:              "pending",
-		SubtotalMinorUnits:  subtotal,
-		TaxMinorUnits:       tax,
+		SubtotalMinorUnits:  quote.SubtotalMinorUnits,
+		TaxMinorUnits:       quote.TaxMinorUnits,
+		FeesMinorUnits:      quote.FeesMinorUnits,
+		TipMinorUnits:       tip,
 		TotalMinorUnits:     total,
-		CurrencyCode:        "USD",
+		TaxBreakdown:        string(breakdownJSON),
+		TaxProvider:         &taxProviderName,
+		QuoteID:             &quote.ID,
+		CurrencyCode:        quote.CurrencyCode,
 		PaymentProvider:     req.PaymentProvider,
 		PaymentIntentID:     paymentIntentID,
 		PaymentStatus:       "captured",
-		CreatedAt:           time.Now().UTC(),
-		UpdatedAt:           time.Now().UTC(),
+		CreatedAt:           now,
+		UpdatedAt:           now,
 	}
 
-	// Insert order
-	orderQuery := `
-		INSERT INTO orders (id, customer_id, business_id, location_id, order_type, requested_pickup_time, status,
-			subtotal_minor_units, tax_minor_units, total_minor_units, currency_code,
-			payment_provider, payment_intent_id, payment_status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`
-	_, err = h.DB.Exec(orderQuery, order.ID, order.CustomerID, order.BusinessID, order.LocationID,
-		order.OrderType, order.RequestedPickupTime, order.Status, order.SubtotalMinorUnits,
-		order.TaxMinorUnits, order.TotalMinorUnits, order.CurrencyCode, order.PaymentProvider,
-		order.PaymentIntentID, order.PaymentStatus, order.CreatedAt, order.UpdatedAt)
+	orderLineItems, err := h.insertOrder(order, lines, quote)
 	if err != nil {
+		// Money was taken but we couldn't save the order: give it back and
+		// free the quote so the customer can simply try again.
 		log.Printf("❌ Failed to create order: %v", err)
+		if rerr := provider.RefundPayment(paymentIntentID, total); rerr != nil {
+			log.Printf("❌ Failed to refund payment %s after order insert failure: %v", paymentIntentID, rerr)
+		}
+		h.releaseQuote(quote.ID)
 		writeError(w, http.StatusInternalServerError, "Failed to create order")
 		return
 	}
 
-	// Create order line items (snapshot from cart)
-	orderLineItems := []orderLineItemResp{}
-	for _, cartLineItem := range cartLineItems {
-		// Fetch item details from catalog
-		var itemName string
-		var itemPrice int
-		err := h.DB.QueryRow("SELECT name, price_minor_units FROM items WHERE id = ?", cartLineItem.ItemID).Scan(&itemName, &itemPrice)
+	// Stripe Tax: the sale is final, so turn the calculation into a tax
+	// transaction for filing. Best effort — the customer has paid and the
+	// order exists, so a failure is logged for follow-up, not returned.
+	h.recordTaxTransaction(r.Context(), quote, order.ID)
+
+	// Delete the cart now that it's an order. This also deletes its quotes
+	// (ON DELETE CASCADE); orders.quote_id keeps the "used" fact.
+	if _, err := h.DB.Exec("DELETE FROM carts WHERE id = ?", cart.ID); err != nil {
+		log.Printf("⚠️ Failed to delete cart after order creation: %v", err)
+	}
+
+	log.Printf("🧾 Order %s from quote %s: subtotal=%d tax=%d fees=%d tip=%d total=%d (%s)",
+		order.ID, quote.ID, order.SubtotalMinorUnits, order.TaxMinorUnits, order.FeesMinorUnits, tip, total, quote.TaxProvider)
+
+	resp := h.buildOrderWithItemsResponse(order, orderLineItems)
+	h.broadcastOrderEvent(order.LocationID, "new_order", resp)
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+// orderExistsForQuote reports whether an order was already placed with quoteID.
+func (h *OrderHandler) orderExistsForQuote(quoteID string) (bool, error) {
+	var n int
+	err := h.DB.QueryRow(`SELECT COUNT(*) FROM orders WHERE quote_id = ?`, quoteID).Scan(&n)
+	return n > 0, err
+}
+
+// loadQuote reads a checkout_quotes row. Returns sql.ErrNoRows if unknown.
+func (h *OrderHandler) loadQuote(quoteID string) (*storedQuote, error) {
+	var (
+		q                        storedQuote
+		linesJSON, breakdownJSON string
+		calc                     sql.NullString
+		usedAt                   sql.NullTime
+	)
+	err := h.DB.QueryRow(`
+		SELECT id, cart_id, location_id, cart_fingerprint, currency_code,
+		       subtotal_minor_units, tax_minor_units, fees_minor_units, total_before_tip_minor_units,
+		       lines, tax_breakdown, tax_provider, provider_calculation_id, expires_at, used_at
+		FROM checkout_quotes WHERE id = ?
+	`, quoteID).Scan(
+		&q.ID, &q.CartID, &q.LocationID, &q.CartFingerprint, &q.CurrencyCode,
+		&q.SubtotalMinorUnits, &q.TaxMinorUnits, &q.FeesMinorUnits, &q.TotalBeforeTipMinorUnits,
+		&linesJSON, &breakdownJSON, &q.TaxProvider, &calc, &q.ExpiresAt, &usedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(linesJSON), &q.Lines); err != nil {
+		return nil, fmt.Errorf("quote %s has invalid lines JSON: %w", quoteID, err)
+	}
+	if err := json.Unmarshal([]byte(breakdownJSON), &q.TaxBreakdown); err != nil {
+		return nil, fmt.Errorf("quote %s has invalid tax_breakdown JSON: %w", quoteID, err)
+	}
+	q.CalculationID = calc.String
+	if usedAt.Valid {
+		q.UsedAt = &usedAt.Time
+	}
+	return &q, nil
+}
+
+// loadAndCheckQuote loads quoteID and checks it may pay for this cart now,
+// in the contract's order: QUOTE_CART_MISMATCH, QUOTE_STALE, QUOTE_ALREADY_USED.
+func (h *OrderHandler) loadAndCheckQuote(quoteID, cartID, locationID string,
+	lines []cartLineItemResp, categories map[string]tax.Category) (*storedQuote, *orderError) {
+
+	stale := &orderError{status: http.StatusConflict, code: codeQuoteStale,
+		msg: "Prices changed or the quote expired. Please review your order again."}
+
+	q, err := h.loadQuote(quoteID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, stale // unknown is treated like expired (contract)
+	}
+	if err != nil {
+		log.Printf("❌ Failed to load quote %s: %v", quoteID, err)
+		return nil, &orderError{status: http.StatusInternalServerError, msg: "Failed to load quote"}
+	}
+	if q.CartID != cartID {
+		return nil, &orderError{status: http.StatusBadRequest, code: codeQuoteCartMismatch,
+			msg: "quoteId belongs to a different cart"}
+	}
+	if !h.clock().Before(q.ExpiresAt) {
+		return nil, stale
+	}
+	if q.LocationID != locationID {
+		return nil, stale
+	}
+	// The cart (lines, quantities, modifiers, current prices, tax categories)
+	// must be exactly what was quoted.
+	if cartFingerprint(lines, categories) != q.CartFingerprint {
+		return nil, stale
+	}
+	if q.UsedAt != nil {
+		return nil, &orderError{status: http.StatusConflict, code: codeQuoteAlreadyUsed,
+			msg: "An order was already placed with this quote"}
+	}
+	return q, nil
+}
+
+// quoteCartNow is the deprecated no-quoteId path: it runs the same checks
+// and pricing as POST /api/cart/{cartId}/quote and saves the quote, so the
+// order still links to a real quote row (and the quote_id uniqueness holds).
+func (h *OrderHandler) quoteCartNow(ctx context.Context, cart *db.Cart, locationID string,
+	lines []cartLineItemResp, categories map[string]tax.Category) (*storedQuote, *orderError) {
+
+	loc, err := loadLocationTaxInfo(h.DB, locationID)
+	if err != nil {
+		if isNotFound(err) {
+			return nil, &orderError{status: http.StatusNotFound, code: codeLocationNotFound, msg: "Location not found"}
+		}
+		log.Printf("❌ Failed to load location %s: %v", locationID, err)
+		return nil, &orderError{status: http.StatusInternalServerError, msg: "Failed to load location"}
+	}
+	if loc.BusinessID != cart.BusinessID {
+		return nil, &orderError{status: http.StatusBadRequest, code: codeInvalidRequest,
+			msg: "locationId belongs to a different business than the cart"}
+	}
+
+	unavailable := []string{}
+	for _, li := range lines {
+		if !li.IsAvailable {
+			unavailable = append(unavailable, li.ID)
+		}
+	}
+	if len(unavailable) > 0 {
+		return nil, &orderError{status: http.StatusConflict, code: codeCartHasUnavailableItems,
+			msg:   "Some items in the cart are unavailable. Remove them and try again.",
+			extra: map[string]any{"unavailableLineItemIds": unavailable}}
+	}
+
+	quoter := &CheckoutQuoteHandler{DB: h.DB, Tax: h.taxProvider(), now: h.clock}
+	resp, calcID, err := quoter.buildQuote(ctx, cart.ID, loc, lines, categories)
+	if err != nil {
+		log.Printf("⚠️ Order: tax unavailable for cart %s at location %s: %v", cart.ID, locationID, err)
+		return nil, &orderError{status: http.StatusBadGateway, code: codeTaxUnavailable, msg: taxUnavailableMsg}
+	}
+	if err := quoter.saveQuote(resp, calcID); err != nil {
+		log.Printf("❌ Failed to save fallback quote: %v", err)
+		return nil, &orderError{status: http.StatusInternalServerError, msg: "Failed to create order"}
+	}
+	expiresAt, _ := time.Parse(time.RFC3339, resp.ExpiresAt)
+	return &storedQuote{
+		ID:                       resp.QuoteID,
+		CartID:                   resp.CartID,
+		LocationID:               resp.LocationID,
+		CartFingerprint:          resp.CartFingerprint,
+		CurrencyCode:             resp.CurrencyCode,
+		SubtotalMinorUnits:       resp.SubtotalMinorUnits,
+		TaxMinorUnits:            resp.TaxMinorUnits,
+		FeesMinorUnits:           resp.FeesMinorUnits,
+		TotalBeforeTipMinorUnits: resp.TotalBeforeTipMinorUnits,
+		Lines:                    resp.Lines,
+		TaxBreakdown:             resp.TaxBreakdown,
+		TaxProvider:              resp.TaxProvider,
+		CalculationID:            calcID,
+		ExpiresAt:                expiresAt,
+	}, nil
+}
+
+// claimQuote marks the quote used if (and only if) nobody else has. Returns
+// false when another request got there first.
+func (h *OrderHandler) claimQuote(quoteID string) (bool, error) {
+	res, err := h.DB.Exec(`UPDATE checkout_quotes SET used_at = ? WHERE id = ? AND used_at IS NULL`,
+		time.Now().UTC(), quoteID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// releaseQuote undoes claimQuote after a failed payment / insert.
+func (h *OrderHandler) releaseQuote(quoteID string) {
+	if _, err := h.DB.Exec(`UPDATE checkout_quotes SET used_at = NULL WHERE id = ?`, quoteID); err != nil {
+		log.Printf("❌ Failed to release quote %s: %v", quoteID, err)
+	}
+}
+
+// insertOrder writes the order, its line items (snapshotted from the cart,
+// with per-line tax copied from the quote) and their modifiers in one
+// transaction, and returns the line items for the response.
+//
+// Names and prices come from the enriched cart lines. That's safe: the quote
+// fingerprint (or the fallback quote made a moment ago) guarantees they are
+// the prices that were quoted.
+func (h *OrderHandler) insertOrder(order *db.Order, lines []cartLineItemResp, quote *storedQuote) ([]orderLineItemResp, error) {
+	lineTax := make(map[string]int, len(quote.Lines))
+	for _, ql := range quote.Lines {
+		lineTax[ql.LineItemID] = ql.TaxMinorUnits
+	}
+
+	tx, err := h.DB.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() // no-op after Commit
+
+	_, err = tx.Exec(`
+		INSERT INTO orders (id, customer_id, business_id, location_id, order_type, requested_pickup_time, status,
+			subtotal_minor_units, tax_minor_units, fees_minor_units, tip_minor_units, total_minor_units,
+			tax_breakdown, tax_provider, quote_id, currency_code,
+			payment_provider, payment_intent_id, payment_status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, order.ID, order.CustomerID, order.BusinessID, order.LocationID, order.OrderType, order.RequestedPickupTime,
+		order.Status, order.SubtotalMinorUnits, order.TaxMinorUnits, order.FeesMinorUnits, order.TipMinorUnits,
+		order.TotalMinorUnits, order.TaxBreakdown, order.TaxProvider, order.QuoteID, order.CurrencyCode,
+		order.PaymentProvider, order.PaymentIntentID, order.PaymentStatus, order.CreatedAt, order.UpdatedAt)
+	if err != nil {
+		return nil, fmt.Errorf("insert order: %w", err)
+	}
+
+	createdAt := order.CreatedAt
+	out := make([]orderLineItemResp, 0, len(lines))
+	for _, li := range lines {
+		lineID := uuid.NewString()
+		_, err := tx.Exec(`
+			INSERT INTO order_line_items (id, order_id, item_id, item_name, item_price_minor_units, quantity,
+				line_item_total_minor_units, tax_minor_units, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, lineID, order.ID, li.ItemID, li.ItemName, li.UnitPriceMinorUnits, li.Quantity,
+			li.LineTotalMinorUnits, lineTax[li.ID], createdAt)
 		if err != nil {
-			log.Printf("❌ Failed to get item details: %v", err)
-			writeError(w, http.StatusInternalServerError, "Failed to create order line items")
-			return
+			return nil, fmt.Errorf("insert order line item: %w", err)
 		}
 
-		lineTotal := itemPrice
-
-		// Fetch and snapshot modifiers
-		orderModifiers := []orderModifierResp{}
-		for _, cartMod := range cartLineItem.Modifiers {
-			var modName string
-			var modPrice int
-			err := h.DB.QueryRow("SELECT name, price_adjustment_minor_units FROM modifiers WHERE id = ?", cartMod.ModifierID).Scan(&modName, &modPrice)
+		mods := make([]orderModifierResp, 0, len(li.Modifiers))
+		for _, m := range li.Modifiers {
+			_, err := tx.Exec(`
+				INSERT INTO order_line_item_modifiers (id, order_line_item_id, modifier_id, modifier_name, price_adjustment_minor_units)
+				VALUES (?, ?, ?, ?, ?)
+			`, uuid.NewString(), lineID, m.ModifierID, m.Name, m.PriceDeltaMinorUnits)
 			if err != nil {
-				log.Printf("❌ Failed to get modifier details: %v", err)
-				writeError(w, http.StatusInternalServerError, "Failed to create order line items")
-				return
+				return nil, fmt.Errorf("insert order modifier: %w", err)
 			}
-
-			lineTotal += modPrice
-
-			orderModifiers = append(orderModifiers, orderModifierResp{
-				ModifierID:                cartMod.ModifierID,
-				ModifierName:              modName,
-				PriceAdjustmentMinorUnits: modPrice,
+			mods = append(mods, orderModifierResp{
+				ModifierID:                m.ModifierID,
+				ModifierName:              m.Name,
+				PriceAdjustmentMinorUnits: m.PriceDeltaMinorUnits,
 			})
-
-			// Insert order line item modifier
-			modID := uuid.NewString()
-			modQuery := `
-				INSERT INTO order_line_item_modifiers (id, order_line_item_id, modifier_id, modifier_name, price_adjustment_minor_units)
-				VALUES (?, ?, ?, ?, ?)
-			`
-			// We'll need to insert this after we have the order line item ID
-			defer func(modID, orderLineItemID, modifierID, modifierName string, priceAdjustment int) {
-				_, err := h.DB.Exec(modQuery, modID, orderLineItemID, modifierID, modifierName, priceAdjustment)
-				if err != nil {
-					log.Printf("❌ Failed to insert order modifier: %v", err)
-				}
-			}(modID, "", cartMod.ModifierID, modName, modPrice)
 		}
 
-		lineTotalWithQty := lineTotal * cartLineItem.Quantity
-
-		// Insert order line item
-		orderLineItemID := uuid.NewString()
-		lineItemQuery := `
-			INSERT INTO order_line_items (id, order_id, item_id, item_name, item_price_minor_units, quantity, line_item_total_minor_units, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		`
-		_, err = h.DB.Exec(lineItemQuery, orderLineItemID, order.ID, cartLineItem.ItemID, itemName, itemPrice, cartLineItem.Quantity, lineTotalWithQty, time.Now().UTC())
-		if err != nil {
-			log.Printf("❌ Failed to insert order line item: %v", err)
-			writeError(w, http.StatusInternalServerError, "Failed to create order line items")
-			return
-		}
-
-		// Now insert the modifiers with the correct order_line_item_id
-		for _, cartMod := range cartLineItem.Modifiers {
-			var modName string
-			var modPrice int
-			err := h.DB.QueryRow("SELECT name, price_adjustment_minor_units FROM modifiers WHERE id = ?", cartMod.ModifierID).Scan(&modName, &modPrice)
-			if err != nil {
-				log.Printf("❌ Failed to get modifier details: %v", err)
-				continue
-			}
-
-			modID := uuid.NewString()
-			modQuery := `
-				INSERT INTO order_line_item_modifiers (id, order_line_item_id, modifier_id, modifier_name, price_adjustment_minor_units)
-				VALUES (?, ?, ?, ?, ?)
-			`
-			_, err = h.DB.Exec(modQuery, modID, orderLineItemID, cartMod.ModifierID, modName, modPrice)
-			if err != nil {
-				log.Printf("❌ Failed to insert order modifier: %v", err)
-			}
-		}
-
-		orderLineItems = append(orderLineItems, orderLineItemResp{
-			ID:                     orderLineItemID,
-			OrderID:                order.ID,
-			ItemID:                 cartLineItem.ItemID,
-			ItemName:               itemName,
-			ItemPriceMinorUnits:    itemPrice,
-			Quantity:               cartLineItem.Quantity,
-			Modifiers:              orderModifiers,
-			LineItemTotalMinorUnits: lineTotalWithQty,
-			CreatedAt:              time.Now().UTC().Format("2006-01-02T15:04:05Z"),
+		out = append(out, orderLineItemResp{
+			ID:                      lineID,
+			OrderID:                 order.ID,
+			ItemID:                  li.ItemID,
+			ItemName:                li.ItemName,
+			ItemPriceMinorUnits:     li.UnitPriceMinorUnits,
+			Quantity:                li.Quantity,
+			Modifiers:               mods,
+			LineItemTotalMinorUnits: li.LineTotalMinorUnits,
+			CreatedAt:               createdAt.Format("2006-01-02T15:04:05Z"),
 		})
 	}
 
-	// Delete cart after order creation
-	_, err = h.DB.Exec("DELETE FROM carts WHERE id = ?", cart.ID)
-	if err != nil {
-		log.Printf("⚠️ Failed to delete cart after order creation: %v", err)
-		// Don't fail the request, just log the warning
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
+	return out, nil
+}
 
-	// Build response
-	resp := h.buildOrderWithItemsResponse(order, orderLineItems)
-
-	// Broadcast new_order event to SSE clients
-	h.broadcastOrderEvent(order.LocationID, "new_order", resp)
-
-	writeJSON(w, http.StatusCreated, resp)
+// recordTaxTransaction tells Stripe Tax the sale happened (reference = order
+// ID). It only does anything when the quote came from the Stripe provider,
+// has a calculation ID, and the configured provider can record transactions;
+// for the manual provider it's a no-op.
+func (h *OrderHandler) recordTaxTransaction(ctx context.Context, quote *storedQuote, orderID string) {
+	if quote.TaxProvider != tax.ProviderStripe || quote.CalculationID == "" {
+		return
+	}
+	recorder, ok := h.taxProvider().(TaxTransactionRecorder)
+	if !ok {
+		log.Printf("⚠️ Order %s: tax provider %q can't record tax transactions; calculation %s not recorded",
+			orderID, h.taxProvider().Name(), quote.CalculationID)
+		return
+	}
+	if err := recorder.RecordTransaction(ctx, quote.CalculationID, orderID); err != nil {
+		log.Printf("❌ Order %s: failed to record tax transaction for calculation %s: %v", orderID, quote.CalculationID, err)
+		return
+	}
+	log.Printf("🧾 Order %s: recorded Stripe tax transaction for calculation %s", orderID, quote.CalculationID)
 }
 
 // HandleGetOrder returns an order by ID.
@@ -401,9 +752,7 @@ func (h *OrderHandler) HandleListCustomerOrders(w http.ResponseWriter, r *http.R
 
 	// Build query
 	query := `
-		SELECT id, customer_id, business_id, location_id, order_type, requested_pickup_time, status,
-			subtotal_minor_units, tax_minor_units, total_minor_units, currency_code,
-			payment_provider, payment_intent_id, payment_status, created_at, updated_at
+		SELECT ` + orderColumns + `
 		FROM orders
 		WHERE customer_id = ?
 	`
@@ -470,9 +819,7 @@ func (h *OrderHandler) HandleListLocationOrders(w http.ResponseWriter, r *http.R
 
 	// Build query
 	query := `
-		SELECT id, customer_id, business_id, location_id, order_type, requested_pickup_time, status,
-			subtotal_minor_units, tax_minor_units, total_minor_units, currency_code,
-			payment_provider, payment_intent_id, payment_status, created_at, updated_at
+		SELECT ` + orderColumns + `
 		FROM orders
 		WHERE location_id = ?
 	`
@@ -549,7 +896,7 @@ func (h *OrderHandler) HandleCancelOrder(w http.ResponseWriter, r *http.Request)
 
 	// Refund payment if captured
 	if order.PaymentStatus == "captured" {
-		provider, err := GetPaymentProvider(order.PaymentProvider)
+		provider, err := h.paymentProvider(order.PaymentProvider)
 		if err != nil {
 			log.Printf("❌ Failed to get payment provider: %v", err)
 			writeError(w, http.StatusInternalServerError, "Failed to process refund")
@@ -638,7 +985,7 @@ func (h *OrderHandler) HandleUpdateOrderStatus(w http.ResponseWriter, r *http.Re
 
 	// If cancelling and payment was captured, refund
 	if req.Status == "cancelled" && order.PaymentStatus == "captured" {
-		provider, err := GetPaymentProvider(order.PaymentProvider)
+		provider, err := h.paymentProvider(order.PaymentProvider)
 		if err != nil {
 			log.Printf("❌ Failed to get payment provider: %v", err)
 			writeError(w, http.StatusInternalServerError, "Failed to process refund")
@@ -725,9 +1072,7 @@ func (h *OrderHandler) HandleOrderEventsSSE(w http.ResponseWriter, r *http.Reque
 // getOrderByID fetches an order and its line items by order ID.
 func (h *OrderHandler) getOrderByID(orderID string) (*db.Order, []orderLineItemResp, error) {
 	query := `
-		SELECT id, customer_id, business_id, location_id, order_type, requested_pickup_time, status,
-			subtotal_minor_units, tax_minor_units, total_minor_units, currency_code,
-			payment_provider, payment_intent_id, payment_status, created_at, updated_at
+		SELECT ` + orderColumns + `
 		FROM orders
 		WHERE id = ?
 	`
@@ -748,17 +1093,27 @@ func (h *OrderHandler) getOrderByID(orderID string) (*db.Order, []orderLineItemR
 	return order, lineItems, nil
 }
 
+// orderColumns is the SELECT list scanOrder expects, in order.
+const orderColumns = `id, customer_id, business_id, location_id, order_type, requested_pickup_time, status,
+			subtotal_minor_units, tax_minor_units, fees_minor_units, tip_minor_units, total_minor_units,
+			tax_breakdown, tax_provider, quote_id, currency_code,
+			payment_provider, payment_intent_id, payment_status, created_at, updated_at`
+
 // scanOrder scans an order from a database row.
 func (h *OrderHandler) scanOrder(row interface {
 	Scan(dest ...interface{}) error
 }) (*db.Order, error) {
 	var order db.Order
 	var requestedPickupTime sql.NullTime
+	var breakdown, taxProvider, quoteID sql.NullString
 
+	// Column order must match orderColumns.
 	err := row.Scan(
 		&order.ID, &order.CustomerID, &order.BusinessID, &order.LocationID,
 		&order.OrderType, &requestedPickupTime, &order.Status,
-		&order.SubtotalMinorUnits, &order.TaxMinorUnits, &order.TotalMinorUnits,
+		&order.SubtotalMinorUnits, &order.TaxMinorUnits, &order.FeesMinorUnits,
+		&order.TipMinorUnits, &order.TotalMinorUnits,
+		&breakdown, &taxProvider, &quoteID,
 		&order.CurrencyCode, &order.PaymentProvider, &order.PaymentIntentID,
 		&order.PaymentStatus, &order.CreatedAt, &order.UpdatedAt,
 	)
@@ -768,6 +1123,17 @@ func (h *OrderHandler) scanOrder(row interface {
 
 	if requestedPickupTime.Valid {
 		order.RequestedPickupTime = &requestedPickupTime.Time
+	}
+	// Orders placed before MO-019 have no breakdown / provider / quote.
+	order.TaxBreakdown = "[]"
+	if breakdown.Valid && breakdown.String != "" {
+		order.TaxBreakdown = breakdown.String
+	}
+	if taxProvider.Valid {
+		order.TaxProvider = &taxProvider.String
+	}
+	if quoteID.Valid {
+		order.QuoteID = &quoteID.String
 	}
 
 	return &order, nil
@@ -802,15 +1168,15 @@ func (h *OrderHandler) getOrderLineItems(orderID string) ([]orderLineItemResp, e
 		}
 
 		lineItems = append(lineItems, orderLineItemResp{
-			ID:                     item.ID,
-			OrderID:                item.OrderID,
-			ItemID:                 item.ItemID,
-			ItemName:               item.ItemName,
-			ItemPriceMinorUnits:    item.ItemPriceMinorUnits,
-			Quantity:               item.Quantity,
-			Modifiers:              modifiers,
+			ID:                      item.ID,
+			OrderID:                 item.OrderID,
+			ItemID:                  item.ItemID,
+			ItemName:                item.ItemName,
+			ItemPriceMinorUnits:     item.ItemPriceMinorUnits,
+			Quantity:                item.Quantity,
+			Modifiers:               modifiers,
 			LineItemTotalMinorUnits: item.LineItemTotalMinorUnits,
-			CreatedAt:              item.CreatedAt.Format("2006-01-02T15:04:05Z"),
+			CreatedAt:               item.CreatedAt.Format("2006-01-02T15:04:05Z"),
 		})
 	}
 
@@ -855,6 +1221,15 @@ func (h *OrderHandler) buildOrderWithItemsResponse(order *db.Order, lineItems []
 		requestedPickupTime = &t
 	}
 
+	// taxBreakdown is stored as JSON; always send an array (never null).
+	breakdown := []taxBreakdownEntryResp{}
+	if order.TaxBreakdown != "" {
+		if err := json.Unmarshal([]byte(order.TaxBreakdown), &breakdown); err != nil {
+			log.Printf("⚠️ Order %s has invalid tax_breakdown JSON: %v", order.ID, err)
+			breakdown = []taxBreakdownEntryResp{}
+		}
+	}
+
 	return orderWithItemsResponse{
 		ID:                  order.ID,
 		CustomerID:          order.CustomerID,
@@ -865,6 +1240,10 @@ func (h *OrderHandler) buildOrderWithItemsResponse(order *db.Order, lineItems []
 		Status:              order.Status,
 		SubtotalMinorUnits:  order.SubtotalMinorUnits,
 		TaxMinorUnits:       order.TaxMinorUnits,
+		TaxBreakdown:        breakdown,
+		TaxProvider:         order.TaxProvider,
+		FeesMinorUnits:      order.FeesMinorUnits,
+		TipMinorUnits:       order.TipMinorUnits,
 		TotalMinorUnits:     order.TotalMinorUnits,
 		CurrencyCode:        order.CurrencyCode,
 		PaymentProvider:     order.PaymentProvider,
