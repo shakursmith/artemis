@@ -398,13 +398,13 @@ func TestGetDevice(t *testing.T) {
 	database := setupTestDB(t)
 
 	profile, _ := CreateProfile(database, "Shakur")
-	created, _ := CreateDevice(database, profile.ID, "TV", "fire_tv", nil, nil)
+	created, _ := CreateDevice(database, profile.ID, "Speaker", "generic", nil, nil)
 	fetched, err := GetDevice(database, created.ID)
 	if err != nil {
 		t.Fatalf("expected no error, got: %v", err)
 	}
 
-	if fetched.Name != "TV" {
+	if fetched.Name != "Speaker" {
 		t.Errorf("expected name 'TV', got '%s'", fetched.Name)
 	}
 }
@@ -423,8 +423,8 @@ func TestListDevicesByProfile(t *testing.T) {
 
 	profile, _ := CreateProfile(database, "Shakur")
 	CreateDevice(database, profile.ID, "Lamp", "govee_light", nil, nil)
-	CreateDevice(database, profile.ID, "TV", "fire_tv", nil, nil)
-	CreateDevice(database, profile.ID, "Camera", "wyze_camera", nil, nil)
+	CreateDevice(database, profile.ID, "Speaker", "generic", nil, nil)
+	CreateDevice(database, profile.ID, "Sensor", "generic", nil, nil)
 
 	devices, err := ListDevicesByProfile(database, profile.ID)
 	if err != nil {
@@ -443,7 +443,7 @@ func TestListDevicesByRoom(t *testing.T) {
 
 	// Create 2 devices and assign them to the room
 	d1, _ := CreateDevice(database, profile.ID, "Lamp", "govee_light", nil, nil)
-	d2, _ := CreateDevice(database, profile.ID, "TV", "fire_tv", nil, nil)
+	d2, _ := CreateDevice(database, profile.ID, "Speaker", "generic", nil, nil)
 	CreateDevice(database, profile.ID, "Unassigned", "generic", nil, nil) // not assigned
 
 	AssignDeviceToRoom(database, d1.ID, room.ID)
@@ -463,7 +463,7 @@ func TestAssignDeviceToRoom(t *testing.T) {
 
 	profile, _ := CreateProfile(database, "Shakur")
 	room, _ := CreateRoom(database, profile.ID, "Office", "desktopcomputer")
-	device, _ := CreateDevice(database, profile.ID, "Monitor", "fire_tv", nil, nil)
+	device, _ := CreateDevice(database, profile.ID, "Display", "generic", nil, nil)
 
 	// Assign the device to the room
 	assigned, err := AssignDeviceToRoom(database, device.ID, room.ID)
@@ -686,13 +686,13 @@ func TestFullOnboardingFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create lamp: %v", err)
 	}
-	tv, err := CreateDevice(database, profile.ID, "Fire TV", "fire_tv", nil, nil)
+	tv, err := CreateDevice(database, profile.ID, "Hub", "generic", nil, nil)
 	if err != nil {
 		t.Fatalf("create tv: %v", err)
 	}
-	cam, err := CreateDevice(database, profile.ID, "Hallway Cam", "wyze_camera", nil, nil)
+	cam, err := CreateDevice(database, profile.ID, "Hallway Sensor", "generic", nil, nil)
 	if err != nil {
-		t.Fatalf("create camera: %v", err)
+		t.Fatalf("create sensor: %v", err)
 	}
 
 	// Step 4: Assign devices to rooms

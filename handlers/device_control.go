@@ -13,7 +13,7 @@ import (
 )
 
 // DeviceControlHandler handles device toggle and control requests.
-// Unlike the Govee/FireTV/Camera handlers which talk to specific integrations,
+// Unlike the Govee handlers which talk to a specific integration directly,
 // this handler provides a generic device control layer — it looks up the device
 // by its internal UUID, determines the device type, and dispatches the command
 // to the appropriate integration handler.
@@ -53,8 +53,8 @@ type toggleRequest struct {
 
 // HandleToggleDevice handles POST /api/device/{id}/toggle
 //
-// Looks up the device by its internal UUID, determines its type (govee_light,
-// fire_tv, wyze_camera), and dispatches the appropriate toggle command.
+// Looks up the device by its internal UUID, determines its type (govee_light is
+// the only supported type today), and dispatches the appropriate toggle command.
 //
 // Request body (optional): {"action": "on"} or {"action": "off"}
 // If action is provided, that exact command is sent (no state query needed).
@@ -95,27 +95,6 @@ func (h *DeviceControlHandler) HandleToggleDevice(w http.ResponseWriter, r *http
 	switch device.DeviceType {
 	case "govee_light":
 		h.toggleGoveeDevice(w, device, req.Action)
-	case "fire_tv":
-		// Fire TV toggle is more complex (requires ADB connection).
-		// For now, return success as a placeholder.
-		writeJSON(w, http.StatusOK, deviceToggleResponse{
-			Success:    true,
-			Verified:   true,
-			DeviceID:   device.ID,
-			DeviceType: device.DeviceType,
-			Message:    "Fire TV toggle not yet implemented via this endpoint",
-			Timestamp:  time.Now().UTC().Format(time.RFC3339),
-		})
-	case "wyze_camera":
-		// Cameras don't really have a simple toggle.
-		writeJSON(w, http.StatusOK, deviceToggleResponse{
-			Success:    true,
-			Verified:   true,
-			DeviceID:   device.ID,
-			DeviceType: device.DeviceType,
-			Message:    "Camera toggle not applicable",
-			Timestamp:  time.Now().UTC().Format(time.RFC3339),
-		})
 	default:
 		writeError(w, http.StatusBadRequest, "unsupported device type: "+device.DeviceType)
 	}

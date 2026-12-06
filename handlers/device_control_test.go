@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -100,55 +99,27 @@ func TestToggleDevice_GoveeNoExternalID(t *testing.T) {
 	}
 }
 
-// TestToggleDevice_FireTVPlaceholder verifies that toggling a Fire TV device
-// returns a successful placeholder response (full implementation coming later).
-func TestToggleDevice_FireTVPlaceholder(t *testing.T) {
-	handler, device := setupTestDeviceControlHandler(t, "Living Room TV", "fire_tv")
+// TestToggleDevice_UnsupportedTypes verifies that device types from removed
+// integrations (Fire TV, Wyze cameras) and generic devices are rejected with a
+// 400 instead of a fake "success" — only govee_light can be toggled.
+func TestToggleDevice_UnsupportedTypes(t *testing.T) {
+	for _, deviceType := range []string{"fire_tv", "wyze_camera", "generic"} {
+		t.Run(deviceType, func(t *testing.T) {
+			handler, device := setupTestDeviceControlHandler(t, "Legacy Device", deviceType)
 
-	req := httptest.NewRequest(http.MethodPost, "/api/device/"+device.ID+"/toggle", nil)
-	req.SetPathValue("id", device.ID)
-	w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/api/device/"+device.ID+"/toggle", nil)
+			req.SetPathValue("id", device.ID)
+			w := httptest.NewRecorder()
 
-	handler.HandleToggleDevice(w, req)
+			handler.HandleToggleDevice(w, req)
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected status 200, got %d: %s", w.Code, w.Body.String())
-	}
-
-	var resp deviceToggleResponse
-	json.NewDecoder(w.Body).Decode(&resp)
-
-	if !resp.Success {
-		t.Error("expected success=true for Fire TV toggle placeholder")
-	}
-	if resp.DeviceType != "fire_tv" {
-		t.Errorf("expected deviceType 'fire_tv', got '%s'", resp.DeviceType)
-	}
-}
-
-// TestToggleDevice_CameraPlaceholder verifies that toggling a camera returns
-// a successful placeholder response (cameras don't have a simple toggle).
-func TestToggleDevice_CameraPlaceholder(t *testing.T) {
-	handler, device := setupTestDeviceControlHandler(t, "Office Cam", "wyze_camera")
-
-	req := httptest.NewRequest(http.MethodPost, "/api/device/"+device.ID+"/toggle", nil)
-	req.SetPathValue("id", device.ID)
-	w := httptest.NewRecorder()
-
-	handler.HandleToggleDevice(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected status 200, got %d: %s", w.Code, w.Body.String())
-	}
-
-	var resp deviceToggleResponse
-	json.NewDecoder(w.Body).Decode(&resp)
-
-	if !resp.Success {
-		t.Error("expected success=true for camera toggle placeholder")
-	}
-	if resp.DeviceType != "wyze_camera" {
-		t.Errorf("expected deviceType 'wyze_camera', got '%s'", resp.DeviceType)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("expected status 400, got %d: %s", w.Code, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), "unsupported device type") {
+				t.Errorf("expected unsupported device type error, got: %s", w.Body.String())
+			}
+		})
 	}
 }
 
@@ -279,7 +250,7 @@ func TestSetBrightness_NotFound(t *testing.T) {
 
 // TestSetBrightness_WrongDeviceType verifies brightness on non-govee device returns 400.
 func TestSetBrightness_WrongDeviceType(t *testing.T) {
-	handler, device := setupTestDeviceControlHandler(t, "Living Room TV", "fire_tv")
+	handler, device := setupTestDeviceControlHandler(t, "Sensor", "generic")
 
 	body := `{"brightness": 50}`
 	req := httptest.NewRequest(http.MethodPost, "/api/device/"+device.ID+"/brightness",
@@ -379,7 +350,7 @@ func TestSetColor_NotFound(t *testing.T) {
 
 // TestSetColor_WrongDeviceType verifies color on non-govee device returns 400.
 func TestSetColor_WrongDeviceType(t *testing.T) {
-	handler, device := setupTestDeviceControlHandler(t, "Office Cam", "wyze_camera")
+	handler, device := setupTestDeviceControlHandler(t, "Sensor", "generic")
 
 	body := `{"r": 100, "g": 100, "b": 100}`
 	req := httptest.NewRequest(http.MethodPost, "/api/device/"+device.ID+"/color",
@@ -440,7 +411,7 @@ func TestGetDeviceState_MissingID(t *testing.T) {
 
 // TestGetDeviceState_NonGoveeDevice verifies that state query on non-govee device returns 400.
 func TestGetDeviceState_NonGoveeDevice(t *testing.T) {
-	handler, device := setupTestDeviceControlHandler(t, "Fire TV", "fire_tv")
+	handler, device := setupTestDeviceControlHandler(t, "Sensor", "generic")
 
 	req := httptest.NewRequest(http.MethodGet, "/api/device/"+device.ID+"/state", nil)
 	req.SetPathValue("id", device.ID)

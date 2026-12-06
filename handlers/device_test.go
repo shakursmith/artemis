@@ -156,7 +156,7 @@ func TestListDevices_WithData(t *testing.T) {
 	h, database, profile, _ := setupTestDeviceHandler(t)
 
 	db.CreateDevice(database, profile.ID, "Lamp", "govee_light", nil, nil)
-	db.CreateDevice(database, profile.ID, "TV", "fire_tv", nil, nil)
+	db.CreateDevice(database, profile.ID, "Speaker", "generic", nil, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/profile/"+profile.ID+"/devices", nil)
 	req.SetPathValue("profileId", profile.ID)

@@ -4,10 +4,8 @@ import (
 	"log"
 	"net/http"
 
-	"github.com/pantheon/artemis/camera"
 	"github.com/pantheon/artemis/config"
 	"github.com/pantheon/artemis/db"
-	"github.com/pantheon/artemis/firetv"
 	"github.com/pantheon/artemis/govee"
 	"github.com/pantheon/artemis/handlers"
 	"github.com/pantheon/artemis/middleware"
@@ -149,7 +147,7 @@ func main() {
 
 	// Device control — generic control endpoints used by the room scene.
 	// Looks up the device by UUID, determines its type, and dispatches commands
-	// to the appropriate integration (Govee API, Fire TV, etc.).
+	// to the appropriate integration (currently Govee).
 	deviceControlHandler := handlers.NewDeviceControlHandler(database, goveeClients)
 	mux.HandleFunc("POST "+cfg.APIBasePath+"/device/{id}/toggle", deviceControlHandler.HandleToggleDevice)
 	mux.HandleFunc("GET "+cfg.APIBasePath+"/device/{id}/state", deviceControlHandler.HandleGetDeviceState)
@@ -335,46 +333,6 @@ func main() {
 	// Query current state of a specific device
 	mux.HandleFunc(cfg.APIBasePath+"/govee/devices/state", handlers.HandleGetDeviceState(goveeClients))
 
-	// Fire TV Remote endpoints - control Fire TV devices via Python microservice
-	// Initialize the Fire TV client that communicates with the Python service
-	firetvClient := firetv.NewClient(cfg.FireTVServiceURL)
-	log.Printf("📺 Fire TV client initialized (service URL: %s)", cfg.FireTVServiceURL)
-
-	// Check if the Python Fire TV service is reachable (non-blocking warning)
-	if err := firetvClient.CheckHealth(); err != nil {
-		log.Printf("⚠️  Fire TV service not reachable: %v", err)
-		log.Printf("⚠️  Fire TV features will not work until the Python service is started")
-		log.Printf("⚠️  Start it with: cd ../firestick && uvicorn main:app --host 0.0.0.0 --port 9090")
-	} else {
-		log.Printf("📺 Fire TV service is healthy and reachable")
-	}
-
-	// Discover Fire TV devices on the local network
-	mux.HandleFunc(cfg.APIBasePath+"/firetv/discover", handlers.HandleFireTVDiscover(firetvClient))
-	// Pair with a Fire TV device (two-step PIN flow)
-	mux.HandleFunc(cfg.APIBasePath+"/firetv/pair", handlers.HandleFireTVPair(firetvClient))
-	// Send remote control commands to a paired Fire TV device
-	mux.HandleFunc(cfg.APIBasePath+"/firetv/command", handlers.HandleFireTVCommand(firetvClient))
-
-	// Wyze Camera Bridge endpoints - view live camera streams
-	// Initialize the camera client that communicates with Docker Wyze Bridge
-	cameraClient := camera.NewClient(cfg.WyzeBridgeURL, cfg.WyzeBridgeAPIKey)
-	log.Printf("📷 Camera client initialized (bridge URL: %s)", cfg.WyzeBridgeURL)
-
-	// Check if the Wyze Bridge is reachable (non-blocking warning)
-	if err := cameraClient.CheckHealth(); err != nil {
-		log.Printf("⚠️  Wyze Bridge not reachable: %v", err)
-		log.Printf("⚠️  Camera features will not work until Wyze Bridge is started")
-		log.Printf("⚠️  Start it with: cd .. && docker compose up -d")
-	} else {
-		log.Printf("📷 Wyze Bridge is healthy and reachable")
-	}
-
-	// List all cameras with status and stream URLs
-	mux.HandleFunc(cfg.APIBasePath+"/cameras", handlers.HandleGetCameras(cameraClient))
-	// Get stream URLs for a specific camera by name
-	mux.HandleFunc(cfg.APIBasePath+"/cameras/stream", handlers.HandleGetCameraStream(cameraClient))
-
 	// ==========================================================================
 	// Diagnostics endpoints — Beacon signal data capture for tuning
 	// ==========================================================================
@@ -541,11 +499,6 @@ func main() {
 	log.Printf("   - GET  %s/govee/devices - List all Govee devices", cfg.APIBasePath)
 	log.Printf("   - POST %s/govee/devices/control - Control Govee device", cfg.APIBasePath)
 	log.Printf("   - GET  %s/govee/devices/state - Query device state", cfg.APIBasePath)
-	log.Printf("   - GET  %s/firetv/discover - Discover Fire TV devices on LAN", cfg.APIBasePath)
-	log.Printf("   - POST %s/firetv/pair - Pair with a Fire TV device", cfg.APIBasePath)
-	log.Printf("   - POST %s/firetv/command - Send command to Fire TV", cfg.APIBasePath)
-	log.Printf("   - GET  %s/cameras - List Wyze cameras", cfg.APIBasePath)
-	log.Printf("   - GET  %s/cameras/stream - Get camera stream URLs", cfg.APIBasePath)
 	log.Printf("  Diagnostics:")
 	log.Printf("   - POST %s/diagnostics/beacon-report - Submit beacon diagnostic report", cfg.APIBasePath)
 	log.Printf("   - GET  %s/diagnostics/beacon-reports - List beacon diagnostic reports", cfg.APIBasePath)

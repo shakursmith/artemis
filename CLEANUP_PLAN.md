@@ -1,6 +1,20 @@
 # Artemis Cleanup Plan — remove Fire TV and Wyze camera code
 
-**Status:** PLANNED (not yet executed). Nothing below has been deleted yet.
+**Status:** DONE (2026-12-06). `go build`, `go vet` and `go test ./...` pass.
+
+### Outcome / decisions made
+- Deleted `firetv/`, `camera/`, `handlers/firetv.go`, `handlers/camera.go`, their
+  routes, startup health checks and config fields. `/api/firetv/*` and
+  `/api/cameras*` now return 404.
+- **Existing device rows:** the local `pantheon.db` only contained `govee_light`
+  devices, so no data migration was written. If another environment has
+  `fire_tv` / `wyze_camera` rows, toggling them now returns 400
+  "unsupported device type" (previously a fake success); they can be deleted
+  from the app.
+- Default room templates (`room_template.go`) no longer contain TV, monitor or
+  camera elements. This matches Apollo's bundled JSON (already on main).
+- Remaining mentions of fire_tv/wyze_camera are only in the regression test
+  `TestToggleDevice_UnsupportedTypes`.
 **Why:** The `wyze-bridge` submodule and the Fire TV service are gone from
 pantheon. Artemis still compiles against them, so new devs see dead endpoints,
 config, and startup warnings. We are focusing on the MVP.

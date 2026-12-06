@@ -35,16 +35,12 @@ artemis/
 │   ├── device_control_test.go # Device control handler tests (toggle, brightness, color)
 │   ├── diagnostics_test.go # Diagnostics handler tests
 │   ├── lightbulb.go    # Lightbulb toggle endpoint
-│   ├── govee.go        # Govee smart light endpoints
-│   ├── firetv.go       # Fire TV remote control endpoints
-│   └── camera.go       # Wyze camera endpoints
+│   └── govee.go        # Govee smart light endpoints
 ├── tax/                 # TaxProvider: manual rates, Stripe Tax, fake (tests)
 ├── middleware/          # HTTP middleware
 │   ├── cors.go         # CORS headers for frontend requests
 │   └── logging.go      # Request logging middleware
 ├── govee/              # Govee API client
-├── firetv/             # Fire TV microservice client
-├── camera/             # Wyze Bridge client
 ├── .env                 # Environment configuration (not committed)
 ├── .env.example         # Example environment configuration
 └── go.mod              # Go module dependencies
@@ -80,7 +76,7 @@ go run main.go
 The server will start on the configured port (default: 8080). On startup it:
 - Initializes the SQLite database (creates `./pantheon.db` if it doesn't exist)
 - Runs schema migrations (safe to run repeatedly)
-- Connects to external service clients (Govee, Fire TV, Wyze)
+- Connects to external service clients (currently Govee)
 
 ```
 🗄️  Database initialized at ./pantheon.db
@@ -130,7 +126,7 @@ devices
 ├── profile_id → profiles(id) ON DELETE CASCADE
 ├── room_id → rooms(id) ON DELETE SET NULL
 ├── name
-├── device_type ("govee_light", "fire_tv", "wyze_camera", "generic")
+├── device_type ("govee_light", "generic")
 ├── external_id (third-party service ID, optional)
 ├── model (optional)
 ├── metadata (JSON blob, optional)
@@ -201,11 +197,8 @@ All configuration is managed through environment variables. Copy `.env.example` 
 | `ENVIRONMENT` | Runtime environment (development/staging/production) | `development` |
 | `API_BASE_PATH` | Base path for API routes | `/api` |
 | `ENABLE_REQUEST_LOGGING` | Enable HTTP request logging | `true` |
-| `GOVEE_API_KEY` | Govee API key (required) | — |
+| `GOVEE_API_KEY` | Govee API key (optional — Govee is disabled when unset) | — |
 | `GOVEE_API_KEY_SECONDARY` | Second Govee account key (optional) | — |
-| `FIRETV_SERVICE_URL` | Fire TV Python service URL | `http://localhost:9090` |
-| `WYZE_BRIDGE_URL` | Wyze Bridge URL | `http://localhost:5050` |
-| `WYZE_BRIDGE_API_KEY` | Wyze Bridge API key (optional) | — |
 | `DB_PATH` | SQLite database path | `./pantheon.db` |
 | `TAX_PROVIDER` | Checkout tax provider: `manual` or `stripe` | `manual` |
 | `STRIPE_SECRET_KEY` | Stripe secret key; required for `TAX_PROVIDER=stripe` | — |
@@ -349,11 +342,6 @@ should be `stripe` and tax should match Stripe's calculation.
 | GET | `/api/govee/devices` | List all Govee devices |
 | POST | `/api/govee/devices/control` | Control Govee device |
 | GET | `/api/govee/devices/state` | Query device state |
-| GET | `/api/firetv/discover` | Discover Fire TV devices |
-| POST | `/api/firetv/pair` | Pair with Fire TV |
-| POST | `/api/firetv/command` | Send Fire TV command |
-| GET | `/api/cameras` | List Wyze cameras |
-| GET | `/api/cameras/stream` | Get camera stream URLs |
 | GET | `/api/health` | Health check |
 
 ### GET /api/health

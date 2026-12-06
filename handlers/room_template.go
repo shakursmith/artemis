@@ -220,7 +220,7 @@ func floatPtr(f float64) *float64 { return &f }
 
 // livingRoomTemplate returns the default Living Room template.
 func livingRoomTemplate() roomTemplateResponse {
-	desc := "A cozy living room with smart TV, standing lamp, and pet camera."
+	desc := "A cozy living room with a standing lamp."
 	return roomTemplateResponse{
 		ID:              "living_room",
 		Name:            "Living Room",
@@ -229,9 +229,7 @@ func livingRoomTemplate() roomTemplateResponse {
 		Elements: []roomElementResponse{
 			{ID: "wall", Type: "decoration", Layer: "background", Position: normalizedPointResponse{0.5, 0.625}, Size: normalizedSizeResponse{1.0, 0.75}, ZPosition: 0, Style: roomElementStyleResponse{FillColor: "#F7EDE2", GradientEndColor: strPtr("#ECDCC8"), CornerRadius: floatPtr(0)}, Label: strPtr("Wall")},
 			{ID: "floor", Type: "decoration", Layer: "background", Position: normalizedPointResponse{0.5, 0.125}, Size: normalizedSizeResponse{1.0, 0.25}, ZPosition: 0, Style: roomElementStyleResponse{FillColor: "#A0784C", GradientEndColor: strPtr("#7A5C3A"), CornerRadius: floatPtr(0)}, Label: strPtr("Floor")},
-			{ID: "tv", Type: "interactable", Layer: "interactable", Position: normalizedPointResponse{0.5, 0.55}, Size: normalizedSizeResponse{0.38, 0.16}, ZPosition: 20, Style: roomElementStyleResponse{FillColor: "#1C1C1E", BorderColor: strPtr("#2C2C2E"), BorderWidth: floatPtr(3), CornerRadius: floatPtr(4)}, Interaction: &roomInteractionResponse{Type: "firetv", IdleAnimation: "shimmer", StateKey: "tvPowered"}, Label: strPtr("Fire TV")},
 			{ID: "lamp", Type: "interactable", Layer: "interactable", Position: normalizedPointResponse{0.85, 0.42}, Size: normalizedSizeResponse{0.12, 0.28}, ZPosition: 20, Style: roomElementStyleResponse{FillColor: "#E8C9A0", BorderColor: strPtr("#D4B08C"), BorderWidth: floatPtr(1), CornerRadius: floatPtr(3)}, Interaction: &roomInteractionResponse{Type: "govee", IdleAnimation: "glow", StateKey: "lampOn"}, Label: strPtr("Standing Lamp")},
-			{ID: "camera", Type: "interactable", Layer: "interactable", Position: normalizedPointResponse{0.58, 0.76}, Size: normalizedSizeResponse{0.07, 0.05}, ZPosition: 22, Style: roomElementStyleResponse{FillColor: "#E8E8E8", BorderColor: strPtr("#CCCCCC"), BorderWidth: floatPtr(1), CornerRadius: floatPtr(4)}, Interaction: &roomInteractionResponse{Type: "camera", IdleAnimation: "blink", StateKey: "cameraActive"}, Label: strPtr("Pet Camera")},
 		},
 	}
 }
@@ -241,7 +239,7 @@ func livingRoomTemplate() roomTemplateResponse {
 // five Govee bulbs spread across the room, so the scene needs to be wider
 // than the phone screen to capture the full layout.
 func officeTemplate() roomTemplateResponse {
-	desc := "A focused workspace with two desks, five Govee lights, and a security camera."
+	desc := "A focused workspace with two desks and five Govee lights."
 	// Device IDs reference the seeded devices in db/seed.go.
 	shakurDesk := "ff342a65-411e-4cc0-9c3f-b4aa12d3a2dc"
 	shakurLamp := "e56f0365-af78-4b02-9f80-ad3a73987463"
@@ -268,14 +266,12 @@ func officeTemplate() roomTemplateResponse {
 			{ID: "bookshelf", Type: "decoration", Layer: "furniture", Position: normalizedPointResponse{0.50, 0.52}, Size: normalizedSizeResponse{0.12, 0.38}, ZPosition: 8, Style: roomElementStyleResponse{FillColor: "#7A6A58", BorderColor: strPtr("#695A48"), BorderWidth: floatPtr(1.5), CornerRadius: floatPtr(2)}, Label: strPtr("Bookshelf")},
 			{ID: "whiteboard", Type: "decoration", Layer: "decoration", Position: normalizedPointResponse{0.50, 0.72}, Size: normalizedSizeResponse{0.18, 0.14}, ZPosition: 15, Style: roomElementStyleResponse{FillColor: "#F5F5F0", BorderColor: strPtr("#CCCCCC"), BorderWidth: floatPtr(2), CornerRadius: floatPtr(2)}, Label: strPtr("Whiteboard")},
 
-			// Interactables — monitor, five Govee lights, camera
-			{ID: "monitor", Type: "interactable", Layer: "interactable", Position: normalizedPointResponse{0.22, 0.50}, Size: normalizedSizeResponse{0.14, 0.10}, ZPosition: 20, Style: roomElementStyleResponse{FillColor: "#1C1C1E", BorderColor: strPtr("#2C2C2E"), BorderWidth: floatPtr(2), CornerRadius: floatPtr(3)}, Interaction: &roomInteractionResponse{Type: "firetv", IdleAnimation: "shimmer", StateKey: "monitorPowered"}, Label: strPtr("Monitor")},
+			// Interactables — five Govee lights
 			{ID: "desk_light_shakur", Type: "interactable", Layer: "interactable", Position: normalizedPointResponse{0.12, 0.42}, Size: normalizedSizeResponse{0.06, 0.14}, ZPosition: 20, Style: roomElementStyleResponse{FillColor: "#C8B898", BorderColor: strPtr("#B8A888"), BorderWidth: floatPtr(1), CornerRadius: floatPtr(3)}, Interaction: &roomInteractionResponse{Type: "govee", IdleAnimation: "glow", StateKey: "shakurDeskLightOn", DeviceID: &shakurDesk}, Label: strPtr("Shakur's Desk")},
 			{ID: "desk_lamp_shakur", Type: "interactable", Layer: "interactable", Position: normalizedPointResponse{0.32, 0.42}, Size: normalizedSizeResponse{0.06, 0.14}, ZPosition: 20, Style: roomElementStyleResponse{FillColor: "#C8B898", BorderColor: strPtr("#B8A888"), BorderWidth: floatPtr(1), CornerRadius: floatPtr(3)}, Interaction: &roomInteractionResponse{Type: "govee", IdleAnimation: "glow", StateKey: "shakurDeskLampOn", DeviceID: &shakurLamp}, Label: strPtr("Shakur's Desk Lamp")},
 			{ID: "office_lamp_bottom", Type: "interactable", Layer: "interactable", Position: normalizedPointResponse{0.50, 0.36}, Size: normalizedSizeResponse{0.06, 0.14}, ZPosition: 20, Style: roomElementStyleResponse{FillColor: "#D4C4A8", BorderColor: strPtr("#C4B498"), BorderWidth: floatPtr(1), CornerRadius: floatPtr(3)}, Interaction: &roomInteractionResponse{Type: "govee", IdleAnimation: "glow", StateKey: "officeLampBottomOn", DeviceID: &officeLampBottom}, Label: strPtr("Office Lamp (Bottom)")},
 			{ID: "office_lamp_top", Type: "interactable", Layer: "interactable", Position: normalizedPointResponse{0.50, 0.60}, Size: normalizedSizeResponse{0.06, 0.14}, ZPosition: 20, Style: roomElementStyleResponse{FillColor: "#D4C4A8", BorderColor: strPtr("#C4B498"), BorderWidth: floatPtr(1), CornerRadius: floatPtr(3)}, Interaction: &roomInteractionResponse{Type: "govee", IdleAnimation: "glow", StateKey: "officeLampTopOn", DeviceID: &officeLampTop}, Label: strPtr("Office Lamp (Top)")},
 			{ID: "najah_desk_light", Type: "interactable", Layer: "interactable", Position: normalizedPointResponse{0.85, 0.42}, Size: normalizedSizeResponse{0.06, 0.14}, ZPosition: 20, Style: roomElementStyleResponse{FillColor: "#C8B898", BorderColor: strPtr("#B8A888"), BorderWidth: floatPtr(1), CornerRadius: floatPtr(3)}, Interaction: &roomInteractionResponse{Type: "govee", IdleAnimation: "glow", StateKey: "najahDeskLightOn", DeviceID: &najahDesk}, Label: strPtr("Najah Desk Light")},
-			{ID: "office_camera", Type: "interactable", Layer: "interactable", Position: normalizedPointResponse{0.50, 0.82}, Size: normalizedSizeResponse{0.04, 0.03}, ZPosition: 22, Style: roomElementStyleResponse{FillColor: "#E0E0E0", BorderColor: strPtr("#C0C0C0"), BorderWidth: floatPtr(1), CornerRadius: floatPtr(4)}, Interaction: &roomInteractionResponse{Type: "camera", IdleAnimation: "blink", StateKey: "officeCameraActive"}, Label: strPtr("Office Camera")},
 		},
 	}
 }
@@ -292,7 +288,6 @@ func bedroomTemplate() roomTemplateResponse {
 			{ID: "wall", Type: "decoration", Layer: "background", Position: normalizedPointResponse{0.5, 0.625}, Size: normalizedSizeResponse{1.0, 0.75}, ZPosition: 0, Style: roomElementStyleResponse{FillColor: "#E8E0F0", GradientEndColor: strPtr("#DDD5E8"), CornerRadius: floatPtr(0)}, Label: strPtr("Wall")},
 			{ID: "floor", Type: "decoration", Layer: "background", Position: normalizedPointResponse{0.5, 0.125}, Size: normalizedSizeResponse{1.0, 0.25}, ZPosition: 0, Style: roomElementStyleResponse{FillColor: "#C4B8A8", GradientEndColor: strPtr("#A89888"), CornerRadius: floatPtr(0)}, Label: strPtr("Floor")},
 			{ID: "nightstand_lamp", Type: "interactable", Layer: "interactable", Position: normalizedPointResponse{0.82, 0.40}, Size: normalizedSizeResponse{0.08, 0.16}, ZPosition: 20, Style: roomElementStyleResponse{FillColor: "#D4C4A8", BorderColor: strPtr("#C4B498"), BorderWidth: floatPtr(1), CornerRadius: floatPtr(3)}, Interaction: &roomInteractionResponse{Type: "govee", IdleAnimation: "glow", StateKey: "nightLampOn"}, Label: strPtr("Nightstand Lamp")},
-			{ID: "bedroom_camera", Type: "interactable", Layer: "interactable", Position: normalizedPointResponse{0.14, 0.72}, Size: normalizedSizeResponse{0.07, 0.05}, ZPosition: 22, Style: roomElementStyleResponse{FillColor: "#E0E0E0", BorderColor: strPtr("#C0C0C0"), BorderWidth: floatPtr(1), CornerRadius: floatPtr(4)}, Interaction: &roomInteractionResponse{Type: "camera", IdleAnimation: "blink", StateKey: "bedroomCameraActive"}, Label: strPtr("Bedroom Camera")},
 			{ID: "led_strip", Type: "interactable", Layer: "interactable", Position: normalizedPointResponse{0.5, 0.54}, Size: normalizedSizeResponse{0.56, 0.02}, ZPosition: 20, Style: roomElementStyleResponse{FillColor: "#AA88CC", BorderColor: strPtr("#9977BB"), BorderWidth: floatPtr(0.5), CornerRadius: floatPtr(1), Opacity: floatPtr(0.8)}, Interaction: &roomInteractionResponse{Type: "govee", IdleAnimation: "glow", StateKey: "ledStripOn"}, Label: strPtr("LED Strip")},
 		},
 	}

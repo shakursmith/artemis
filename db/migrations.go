@@ -39,7 +39,7 @@ var migrations = []string{
 
 	// devices table — smart devices registered by the user
 	// room_id is nullable so devices can exist without being assigned to a room yet
-	// device_type maps to the integration handler (govee_light, fire_tv, wyze_camera, generic)
+	// device_type maps to the integration handler (govee_light, generic)
 	// external_id links to the third-party service's identifier for this device
 	// metadata stores extra JSON data specific to the device type
 	`CREATE TABLE IF NOT EXISTS devices (

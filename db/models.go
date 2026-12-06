@@ -32,14 +32,14 @@ type Room struct {
 
 // Device represents a smart device the user has registered.
 // Devices belong to a profile and can optionally be assigned to a room.
-// The device_type field maps to integration handlers (govee_light, fire_tv, etc.)
+// The device_type field maps to integration handlers (govee_light, etc.)
 // and external_id connects to the third-party service's device identifier.
 type Device struct {
 	ID         string  `json:"id"`
 	ProfileID  string  `json:"profileId"`
 	RoomID     *string `json:"roomId,omitempty"`     // nullable — unassigned devices have no room
 	Name       string  `json:"name"`                 // user-given friendly name
-	DeviceType string  `json:"deviceType"`           // "govee_light", "fire_tv", "wyze_camera", "generic"
+	DeviceType string  `json:"deviceType"`           // "govee_light", "generic"
 	ExternalID *string `json:"externalId,omitempty"` // ID from the external service (e.g. Govee device ID)
 	Model      *string `json:"model,omitempty"`      // device model string from the service
 	Metadata   *string `json:"metadata,omitempty"`   // JSON blob for extra device-specific data

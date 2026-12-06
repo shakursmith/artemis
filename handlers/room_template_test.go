@@ -41,7 +41,7 @@ func setupTestRoomTemplateHandler(t *testing.T, roomName string) (*RoomTemplateH
 // =============================================================================
 
 // TestGetRoomTemplate_LivingRoom verifies the Living Room template is returned
-// correctly with all expected fields (wall, floor, 3 interactables).
+// correctly with all expected fields (wall, floor, 1 interactable).
 func TestGetRoomTemplate_LivingRoom(t *testing.T) {
 	h, _, room := setupTestRoomTemplateHandler(t, "Living Room")
 
@@ -70,20 +70,20 @@ func TestGetRoomTemplate_LivingRoom(t *testing.T) {
 		t.Errorf("expected at least 2 elements, got %d", len(resp.Elements))
 	}
 
-	// Count interactables — Living Room should have 3 (tv, lamp, camera).
+	// Count interactables — Living Room should have 1 (lamp).
 	interactables := 0
 	for _, e := range resp.Elements {
 		if e.Interaction != nil {
 			interactables++
 		}
 	}
-	if interactables != 3 {
-		t.Errorf("expected 3 interactables, got %d", interactables)
+	if interactables != 1 {
+		t.Errorf("expected 1 interactable, got %d", interactables)
 	}
 }
 
-// TestGetRoomTemplate_Office verifies the Office template has 7 interactables
-// (monitor, 5 Govee lights, camera) with correct stateKeys and canvasScale.
+// TestGetRoomTemplate_Office verifies the Office template has 5 interactables
+// (all Govee lights) with correct stateKeys and canvasScale.
 func TestGetRoomTemplate_Office(t *testing.T) {
 	h, _, room := setupTestRoomTemplateHandler(t, "Office")
 
@@ -112,16 +112,13 @@ func TestGetRoomTemplate_Office(t *testing.T) {
 		t.Errorf("expected canvasScale 2.5, got %f", *resp.CanvasScale)
 	}
 
-	// Verify interactable stateKeys — 7 interactables total:
-	// 1 monitor, 5 Govee lights, 1 camera.
+	// Verify interactable stateKeys — 5 interactables total, all Govee lights.
 	expectedKeys := map[string]bool{
-		"monitorPowered":     false,
 		"shakurDeskLightOn":  false,
 		"shakurDeskLampOn":   false,
 		"officeLampBottomOn": false,
 		"officeLampTopOn":    false,
 		"najahDeskLightOn":   false,
-		"officeCameraActive": false,
 	}
 	for _, e := range resp.Elements {
 		if e.Interaction != nil {
