@@ -96,9 +96,30 @@ info:
     - Different modifiers (for example, Large vs Small, or Large vs no
       modifiers) always make a separate line.
 
-    Merging only happens on POST. Using
-    `PUT /cart/{cartId}/line-item/{lineItemId}` to change a line's modifiers
-    so they match another line does NOT combine the two lines.
+    ## Editing Items: Merge on Update
+
+    `PUT /cart/{cartId}/line-item/{lineItemId}` also merges lines that an edit
+    makes identical, so a cart never holds two rows for the same thing:
+
+    - If the request changes the line's modifier set (compared the same way as
+      above: order-insensitive, duplicates once) and ANOTHER line in the cart now
+      has the same `itemId` and modifier set, the two lines are combined. The
+      other (existing) line survives. Its quantity becomes its own quantity
+      plus the edited line's new `quantity`. The edited line and its modifiers
+      are deleted.
+    - The response is **200 OK** with the **surviving** line. Its `id` is
+      different from the `lineItemId` in the path, and `mergedIntoLineItemId`
+      is set to the survivor's `id`. Clients should refresh the cart when they
+      see this field.
+    - Quantity-only edits never merge. An edit counts as quantity-only when
+      `modifiers` is omitted (or `null`), or when it holds the line's current
+      modifier set. An omitted `modifiers` keeps the line's current modifiers.
+      To clear all modifiers, send `"modifiers": []`.
+    - Otherwise the line is updated in place: same `id`, and
+      `mergedIntoLineItemId` is absent.
+
+    The lookup and all writes happen in one transaction, so an error never
+    leaves a half-merged cart.
 
     ## Order Model
 
@@ -867,11 +888,32 @@ components:
           minimum: 1
         modifiers:
           type: array
-          description: Updated modifiers for this item
+          description: |
+            Replacement modifiers for this item. Omit (or send null) to keep the
+            line's current modifiers. Send [] to clear them.
           items:
             $ref: '#/components/schemas/SelectedModifier'
       required:
         - quantity
+
+    UpdateLineItemResponse:
+      description: |
+        Response to PUT /cart/{cartId}/line-item/{lineItemId}: a CartLineItem,
+        plus `mergedIntoLineItemId` when the edit merged this line into another.
+      allOf:
+        - $ref: '#/components/schemas/CartLineItem'
+        - type: object
+          properties:
+            mergedIntoLineItemId:
+              type: string
+              format: uuid
+              readOnly: true
+              description: |
+                Present only when the edit made this line identical to another
+                line and the two were merged. Equals `id` (the surviving line).
+                The line at the request's path `lineItemId` was deleted, so
+                clients should refresh the cart.
+              example: "d1e2f3a4-b5c6-7890-def1-234567890123"
 
     CreateOrderRequest:
       type: object
@@ -1236,10 +1278,18 @@ paths:
       summary: Update a cart line item
       description: |
         Updates the quantity or modifiers of a line item. `quantity` replaces
-        the old value (it is not added to it). Changing the modifiers so they
-        match another line does NOT combine the two lines; merging only happens
-        on POST /cart/{cartId}/line-items. Returns the fully filled-in
-        CartLineItem.
+        the old value (it is not added to it). If `modifiers` is omitted, the
+        line keeps its current modifiers.
+
+        **Merge rule:** if the new modifier set differs from the line's current
+        one and matches ANOTHER line with the same `itemId`, the two lines are
+        combined. See "Editing Items: Merge on Update". The existing line
+        survives with quantity = its quantity + the new `quantity`, and the
+        edited line is deleted. The response is then the surviving line: its
+        `id` differs from the path `lineItemId`, and `mergedIntoLineItemId` is
+        set. Quantity-only edits never merge.
+
+        Returns the fully filled-in line.
       tags:
         - Customer - Cart
       parameters:
@@ -1265,11 +1315,14 @@ paths:
               $ref: '#/components/schemas/UpdateLineItemRequest'
       responses:
         '200':
-          description: Line item updated
+          description: |
+            Line item updated in place, or merged into another line. When
+            merged, `id` is the surviving line's id and `mergedIntoLineItemId`
+            is set. The line at the path `lineItemId` no longer exists.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CartLineItem'
+                $ref: '#/components/schemas/UpdateLineItemResponse'
         '400':
           description: Invalid request
           content:
