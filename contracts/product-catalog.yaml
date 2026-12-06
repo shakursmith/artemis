@@ -1,7 +1,7 @@
 openapi: 3.0.0
 info:
   title: Artemis Product Catalog API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Product catalog API for food and drink menu management in shop mode.
 
@@ -17,6 +17,31 @@ info:
     **CRITICAL:** These two systems must never share table names, model names, or
     route paths. Product catalog uses "menu" (ProductMenu), "category", "item".
     Shop menu uses "menu_option", "menu_option_template", "menu", etc.
+
+    ## Item Tax Category (MO-017)
+
+    Every item has a `taxCategory` that decides how it is taxed at checkout
+    (see "Checkout Price Quote" in contracts/cart-checkout.yaml):
+
+    | taxCategory | Use for | Manual provider rate | Stripe Tax |
+    |-------------|---------|----------------------|------------|
+    | `prepared_food` (default) | drinks, pastries, anything made in-store | location.taxRatePercent | prepared food tax code |
+    | `grocery` | bagged coffee beans, packaged snacks (many states tax these lower or not at all) | location.groceryTaxRatePercent (default 0) | food-for-home-consumption tax code |
+    | `non_taxable` | gift cards, donations, etc. | 0 | nontaxable tax code |
+
+    - Always present on Item responses, including `/product-menu/{menuId}/full`
+      (ItemWithModifiers inherits it).
+    - Optional on create and bulk import; omitted = `prepared_food`.
+    - Optional on update; omitted = keep the item's current category (so
+      older clients don't reset it).
+    - Any other value is a 400 validation error (bulk import: a per-row
+      error with `field: "itemTaxCategory"`).
+    - Modifiers don't have their own category; a modifier's price is taxed
+      with its item.
+
+    **Migration:** `items.tax_category TEXT NOT NULL DEFAULT 'prepared_food'`
+    with a CHECK constraint on the three values. Existing items get
+    `prepared_food`, which matches today's behavior (everything taxed).
 
 servers:
   - url: /api
@@ -204,6 +229,14 @@ components:
           type: boolean
           description: Quick toggle for sold-out status (kiosk can flip this)
           example: false
+        taxCategory:
+          type: string
+          enum: [prepared_food, grocery, non_taxable]
+          default: prepared_food
+          description: |
+            How this item is taxed at checkout (added in MO-017). See "Item Tax
+            Category" in the API description.
+          example: "prepared_food"
         displayOrder:
           type: integer
           description: Display order within the category (0-indexed)
@@ -226,6 +259,7 @@ components:
         - currencyCode
         - isAvailable
         - isSoldOut
+        - taxCategory
         - displayOrder
         - createdAt
         - updatedAt
@@ -519,6 +553,12 @@ components:
         isSoldOut:
           type: boolean
           example: false
+        taxCategory:
+          type: string
+          enum: [prepared_food, grocery, non_taxable]
+          default: prepared_food
+          description: Optional (added in MO-017). Omitted = prepared_food.
+          example: "prepared_food"
         displayOrder:
           type: integer
           example: 3
@@ -562,6 +602,14 @@ components:
         isSoldOut:
           type: boolean
           example: false
+        taxCategory:
+          type: string
+          enum: [prepared_food, grocery, non_taxable]
+          description: |
+            Optional (added in MO-017). Omitted = keep the item's current
+            category, so clients built before MO-017 don't reset a grocery
+            item back to prepared_food when they edit it.
+          example: "grocery"
         displayOrder:
           type: integer
           example: 3
@@ -796,6 +844,16 @@ components:
         itemDisplayOrder:
           type: integer
           example: 0
+        itemTaxCategory:
+          type: string
+          enum: [prepared_food, grocery, non_taxable]
+          default: prepared_food
+          description: |
+            Optional (added in MO-017). Omitted or empty = prepared_food. Any
+            other value fails validation with a BulkMenuImportRowError
+            (field "itemTaxCategory"). When several rows describe the same
+            item (one per modifier), the first row's value is used.
+          example: "grocery"
         modifierGroupName:
           type: string
           example: "Size"
