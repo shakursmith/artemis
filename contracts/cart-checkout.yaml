@@ -1474,14 +1474,15 @@ components:
             start as `confirmed` instead of `pending` (MO-028).
           example: "pending"
         statusReason:
-          allOf:
-            - $ref: '#/components/schemas/OrderStatusReason'
+          type: string
+          enum: [item_unavailable, too_busy, closing_soon, kitchen_issue, customer_request, no_response, other, null]
           nullable: true
           readOnly: true
           description: |
             Why the order was cancelled (added in MO-028). null unless
             `status` is `cancelled`, and null for orders cancelled before
-            MO-028. Always sent (as null when empty).
+            MO-028. Always sent (as null when empty). Same values as
+            `OrderStatusReason`.
           example: null
         statusNote:
           type: string
