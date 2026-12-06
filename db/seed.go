@@ -178,6 +178,7 @@ type shopSeedItem struct {
 	PriceMinor     int    // cents
 	Order          int
 	DietaryTags    string // JSON array string, e.g. `["vegan"]`
+	PrepMinutes    int    // prep time in minutes (MO-010); 0 = column default (15)
 	ModifierGroups []shopSeedModifierGroup
 }
 
@@ -274,8 +275,12 @@ var ShopSeedConfig = struct {
 	PostalCode:   "97209",
 	Country:      "US",
 	Timezone:     "America/Los_Angeles",
-	// Opening hours: Mon-Fri 6am-6pm, Sat-Sun 7am-5pm
-	OpeningHours: `{"monday":{"open":"06:00","close":"18:00"},"tuesday":{"open":"06:00","close":"18:00"},"wednesday":{"open":"06:00","close":"18:00"},"thursday":{"open":"06:00","close":"18:00"},"friday":{"open":"06:00","close":"18:00"},"saturday":{"open":"07:00","close":"17:00"},"sunday":{"open":"07:00","close":"17:00"}}`,
+	// Opening hours: Mon-Fri 6am-6pm, Sat-Sun 7am-5pm.
+	// Uses the OpeningHours schema ({"ranges":[...]} per day). The previous
+	// flat {"open","close"} shape didn't decode into DayHours, so the seed shop
+	// always read as closed — which would also make every pickup estimate
+	// "closed" (MO-010).
+	OpeningHours: `{"monday":{"ranges":[{"open":"06:00","close":"18:00"}]},"tuesday":{"ranges":[{"open":"06:00","close":"18:00"}]},"wednesday":{"ranges":[{"open":"06:00","close":"18:00"}]},"thursday":{"ranges":[{"open":"06:00","close":"18:00"}]},"friday":{"ranges":[{"open":"06:00","close":"18:00"}]},"saturday":{"ranges":[{"open":"07:00","close":"17:00"}]},"sunday":{"ranges":[{"open":"07:00","close":"17:00"}]}}`,
 	OrderModes:   `["pickup","dineIn"]`,
 
 	// === Rooms ===
@@ -311,7 +316,7 @@ var ShopSeedConfig = struct {
 			Items: []shopSeedItem{
 				{
 					ID: "i0000000-0000-0000-0000-000000000001", Name: "House Drip Coffee",
-					Desc: "Our signature medium roast, brewed fresh every hour", PriceMinor: 325, Order: 0,
+					Desc: "Our signature medium roast, brewed fresh every hour", PriceMinor: 325, Order: 0, PrepMinutes: 3,
 					ModifierGroups: []shopSeedModifierGroup{
 						{
 							ID: "mg000000-0000-0000-0000-000000000001", Name: "Size", Min: 1, Max: 1, Order: 0,
@@ -325,7 +330,7 @@ var ShopSeedConfig = struct {
 				},
 				{
 					ID: "i0000000-0000-0000-0000-000000000002", Name: "Vanilla Latte",
-					Desc: "Espresso with steamed milk and house-made vanilla syrup", PriceMinor: 550, Order: 1,
+					Desc: "Espresso with steamed milk and house-made vanilla syrup", PriceMinor: 550, Order: 1, PrepMinutes: 5,
 					ModifierGroups: []shopSeedModifierGroup{
 						{
 							ID: "mg000000-0000-0000-0000-000000000002", Name: "Size", Min: 1, Max: 1, Order: 0,
@@ -347,7 +352,7 @@ var ShopSeedConfig = struct {
 				},
 				{
 					ID: "i0000000-0000-0000-0000-000000000003", Name: "Cold Brew",
-					Desc: "Slow-steeped for 20 hours, smooth and bold", PriceMinor: 475, Order: 2,
+					Desc: "Slow-steeped for 20 hours, smooth and bold", PriceMinor: 475, Order: 2, PrepMinutes: 2,
 					ModifierGroups: []shopSeedModifierGroup{
 						{
 							ID: "mg000000-0000-0000-0000-000000000004", Name: "Size", Min: 1, Max: 1, Order: 0,
@@ -361,7 +366,7 @@ var ShopSeedConfig = struct {
 				},
 				{
 					ID: "i0000000-0000-0000-0000-000000000004", Name: "Espresso",
-					Desc: "Double shot of our house espresso blend", PriceMinor: 350, Order: 3,
+					Desc: "Double shot of our house espresso blend", PriceMinor: 350, Order: 3, PrepMinutes: 3,
 				},
 			},
 		},
@@ -373,16 +378,16 @@ var ShopSeedConfig = struct {
 			Items: []shopSeedItem{
 				{
 					ID: "i0000000-0000-0000-0000-000000000005", Name: "Butter Croissant",
-					Desc: "Flaky, golden, made with real French butter", PriceMinor: 395, Order: 0,
+					Desc: "Flaky, golden, made with real French butter", PriceMinor: 395, Order: 0, PrepMinutes: 2,
 				},
 				{
 					ID: "i0000000-0000-0000-0000-000000000006", Name: "Blueberry Muffin",
-					Desc: "Loaded with fresh Oregon blueberries", PriceMinor: 425, Order: 1,
+					Desc: "Loaded with fresh Oregon blueberries", PriceMinor: 425, Order: 1, PrepMinutes: 1,
 					DietaryTags: `["vegetarian"]`,
 				},
 				{
 					ID: "i0000000-0000-0000-0000-000000000007", Name: "Cinnamon Roll",
-					Desc: "Warm, gooey, topped with cream cheese icing", PriceMinor: 495, Order: 2,
+					Desc: "Warm, gooey, topped with cream cheese icing", PriceMinor: 495, Order: 2, PrepMinutes: 4,
 					DietaryTags: `["vegetarian"]`,
 				},
 			},
@@ -395,7 +400,7 @@ var ShopSeedConfig = struct {
 			Items: []shopSeedItem{
 				{
 					ID: "i0000000-0000-0000-0000-000000000008", Name: "Turkey Avocado Club",
-					Desc: "Roasted turkey, avocado, bacon, lettuce, tomato on sourdough", PriceMinor: 1195, Order: 0,
+					Desc: "Roasted turkey, avocado, bacon, lettuce, tomato on sourdough", PriceMinor: 1195, Order: 0, PrepMinutes: 12,
 					ModifierGroups: []shopSeedModifierGroup{
 						{
 							ID: "mg000000-0000-0000-0000-000000000005", Name: "Add-ons", Min: 0, Max: 3, Order: 0,
@@ -409,7 +414,7 @@ var ShopSeedConfig = struct {
 				},
 				{
 					ID: "i0000000-0000-0000-0000-000000000009", Name: "Caprese Panini",
-					Desc: "Fresh mozzarella, tomato, basil, balsamic glaze on ciabatta", PriceMinor: 1095, Order: 1,
+					Desc: "Fresh mozzarella, tomato, basil, balsamic glaze on ciabatta", PriceMinor: 1095, Order: 1, PrepMinutes: 12,
 					DietaryTags: `["vegetarian"]`,
 					ModifierGroups: []shopSeedModifierGroup{
 						{
@@ -536,10 +541,16 @@ func SeedShopData(database *sql.DB) error {
 				dietaryTags = "[]"
 			}
 
+			// Realistic prep times drive the pickup estimate (contracts/pickup.yaml).
+			prepMinutes := item.PrepMinutes
+			if prepMinutes == 0 {
+				prepMinutes = DefaultItemPrepMinutes
+			}
+
 			_, err = tx.Exec(
-				`INSERT INTO items (id, category_id, name, description, price_minor_units, currency_code, dietary_tags, is_available, is_sold_out, display_order, created_at, updated_at)
-				 VALUES (?, ?, ?, ?, ?, 'USD', ?, 1, 0, ?, ?, ?)`,
-				item.ID, cat.ID, item.Name, item.Desc, item.PriceMinor, dietaryTags, item.Order, now, now,
+				`INSERT INTO items (id, category_id, name, description, price_minor_units, currency_code, dietary_tags, is_available, is_sold_out, display_order, prep_time_minutes, created_at, updated_at)
+				 VALUES (?, ?, ?, ?, ?, 'USD', ?, 1, 0, ?, ?, ?, ?)`,
+				item.ID, cat.ID, item.Name, item.Desc, item.PriceMinor, dietaryTags, item.Order, prepMinutes, now, now,
 			)
 			if err != nil {
 				return fmt.Errorf("failed to seed item %s: %w", item.Name, err)
