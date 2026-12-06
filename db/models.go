@@ -304,6 +304,11 @@ type ShopConfig struct {
 	// FeaturedItem is the item the owner is promoting, or null if none is
 	// set (or the item was deleted).
 	FeaturedItem *FeaturedItem `json:"featuredItem"`
+
+	// PickupSettings is the location's busy mode / pause state (MO-010), so
+	// the in-shop app gets it from the bootstrap call. Display data only;
+	// ready times come from GET /cart/{cartId}/pickup-estimate.
+	PickupSettings *PickupSettingsResponse `json:"pickupSettings"`
 }
 
 // FeaturedItem is a compact view of a product-catalog item, used for the
@@ -379,6 +384,9 @@ type Item struct {
 	IsAvailable      bool      `json:"isAvailable"`
 	IsSoldOut        bool      `json:"isSoldOut"`
 	DisplayOrder     int       `json:"displayOrder"`
+	// PrepTimeMinutes is how long the item takes to make (1-240, default 15).
+	// Input to the pickup estimate — see contracts/pickup.yaml (MO-010).
+	PrepTimeMinutes  int       `json:"prepTimeMinutes"`
 	CreatedAt        time.Time `json:"createdAt"`
 	UpdatedAt        time.Time `json:"updatedAt"`
 }
@@ -579,6 +587,7 @@ type Order struct {
 	LocationID           string     `json:"locationId"`
 	OrderType            string     `json:"orderType"`            // "order-ahead" or "asap"
 	RequestedPickupTime  *time.Time `json:"requestedPickupTime,omitempty"` // only for order-ahead
+	EstimatedReadyAt     *time.Time `json:"estimatedReadyAt"`              // only for asap (MO-010), computed at creation
 	Status               string     `json:"status"`               // pending, confirmed, preparing, ready, completed, cancelled
 	SubtotalMinorUnits   int        `json:"subtotalMinorUnits"`
 	TaxMinorUnits        int        `json:"taxMinorUnits"`
