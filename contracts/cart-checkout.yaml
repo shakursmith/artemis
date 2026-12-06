@@ -604,8 +604,11 @@ info:
     - `status: cancelled`, `statusReason: no_response`, `statusNote: null`.
     - Refunded if the payment was captured (same refund as a staff cancel).
     - SSE `order_updated` is broadcast and the customer gets the
-      `order_cancelled` push with title "Order not accepted" (see
-      contracts/push-notifications.yaml).
+      `order_declined` push with title "Order not accepted" (see
+      contracts/push-notifications.yaml). It is `order_declined`, not
+      `order_cancelled`, because the order was never accepted: every
+      `pending → cancelled` change is a decline, except staff cancelling with
+      `reason: customer_request`.
     - The clock starts at the order's `createdAt`.
     - A background job checks about once a minute, so an order may be
       cancelled up to ~1 minute after the deadline. If staff accept the order

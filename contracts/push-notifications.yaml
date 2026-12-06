@@ -365,7 +365,13 @@ components:
 
     PushEventType:
       type: string
-      description: See "Events and recipients"
+      description: |
+        See "Events and recipients". `order_declined` is sent for every
+        `pending → cancelled` change (staff decline, or the pending-timeout job
+        with reason `no_response`, titled "Order not accepted"), except staff
+        cancelling with `reason: customer_request`. `order_cancelled` is sent
+        for `confirmed/preparing/ready → cancelled` by staff, and for that
+        `pending` + `customer_request` case.
       enum:
         - new_order
         - new_order_auto_accepted
