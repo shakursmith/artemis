@@ -45,3 +45,43 @@ func TestValidate_GoveeOptional(t *testing.T) {
 		t.Errorf("Validate() with no Govee key = %v, want nil", err)
 	}
 }
+
+// TestAPNsConfigured: real pushes need all four APNs settings; any one
+// missing means the log-only sender (MO-030).
+func TestAPNsConfigured(t *testing.T) {
+	full := Config{APNsKeyPath: "/k.p8", APNsKeyID: "KEY", APNsTeamID: "TEAM", APNsBundleID: "com.x"}
+	if !full.APNsConfigured() {
+		t.Error("all four set → configured")
+	}
+	for _, strip := range []func(*Config){
+		func(c *Config) { c.APNsKeyPath = "" },
+		func(c *Config) { c.APNsKeyID = "" },
+		func(c *Config) { c.APNsTeamID = "" },
+		func(c *Config) { c.APNsBundleID = "" },
+	} {
+		c := full
+		strip(&c)
+		if c.APNsConfigured() {
+			t.Errorf("missing one field should not be configured: %+v", c)
+		}
+	}
+}
+
+func TestLoad_APNsFromEnv(t *testing.T) {
+	t.Setenv("APNS_KEY_PATH", " /keys/AuthKey.p8 ")
+	t.Setenv("APNS_KEY_ID", "ABC123DEFG")
+	t.Setenv("APNS_TEAM_ID", "TEAM123456")
+	t.Setenv("APNS_BUNDLE_ID", "com.example.apollo")
+	t.Setenv("APNS_USE_SANDBOX", "true")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.APNsKeyPath != "/keys/AuthKey.p8" || cfg.APNsKeyID != "ABC123DEFG" || cfg.APNsTeamID != "TEAM123456" ||
+		cfg.APNsBundleID != "com.example.apollo" || !cfg.APNsUseSandbox {
+		t.Errorf("unexpected APNs config: %+v", cfg)
+	}
+	if !cfg.APNsConfigured() {
+		t.Error("expected APNsConfigured")
+	}
+}

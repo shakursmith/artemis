@@ -534,6 +534,28 @@ var migrations = []string{
 		FOREIGN KEY (cart_id) REFERENCES carts(id) ON DELETE CASCADE,
 		FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE CASCADE
 	);`,
+
+	// push_devices — APNs device tokens registered by the app (MO-030,
+	// contracts/push-notifications.yaml). The token is the primary key, so
+	// registering the same token again is an upsert, and a device is either
+	// a customer device or a staff device for one location at a time.
+	//   - environment picks the APNs gateway (sandbox | production)
+	//   - role: customer → customer_id set; staff → location_id set
+	//   - last_seen_at is bumped on every (re-)registration so stale rows
+	//     can be spotted later; updated_at mirrors it (contract field)
+	`CREATE TABLE IF NOT EXISTS push_devices (
+		token TEXT PRIMARY KEY,
+		platform TEXT NOT NULL DEFAULT 'ios',
+		environment TEXT NOT NULL CHECK (environment IN ('sandbox', 'production')),
+		role TEXT NOT NULL CHECK (role IN ('customer', 'staff')),
+		customer_id TEXT,
+		location_id TEXT,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		last_seen_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE CASCADE,
+		FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE CASCADE
+	);`,
 }
 
 // RunMigrations executes all schema migrations against the given database connection.
@@ -564,6 +586,11 @@ func RunMigrations(db *sql.DB) error {
 		// Quotes are looked up by cart (POST /orders) and swept by expiry (cleanup job).
 		`CREATE INDEX IF NOT EXISTS idx_checkout_quotes_cart_id ON checkout_quotes(cart_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_checkout_quotes_expires_at ON checkout_quotes(expires_at)`,
+
+		// Push recipients are looked up by (role, location) for staff
+		// new-order pushes and by (role, customer) for customer pushes (MO-030).
+		`CREATE INDEX IF NOT EXISTS idx_push_devices_role_location ON push_devices(role, location_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_push_devices_role_customer ON push_devices(role, customer_id)`,
 	}
 	for _, idx := range indexMigrations {
 		if _, err := db.Exec(idx); err != nil {

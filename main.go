@@ -11,6 +11,7 @@ import (
 	"github.com/pantheon/artemis/govee"
 	"github.com/pantheon/artemis/handlers"
 	"github.com/pantheon/artemis/middleware"
+	"github.com/pantheon/artemis/push"
 	"github.com/pantheon/artemis/tax"
 )
 
@@ -101,6 +102,25 @@ func main() {
 	cartHandler := handlers.NewCartHandler(database)
 	orderHandler := handlers.NewOrderHandler(database)
 	pickupHandler := handlers.NewPickupHandler(database)
+
+	// Push notifications (MO-030): register the APNs dispatcher as another
+	// order-event listener, next to SSE. Real APNs when all APNS_* vars are
+	// set and the .p8 key loads; otherwise a log-only sender. Dispatch only
+	// enqueues onto a buffered channel drained by one worker goroutine, so
+	// order requests never wait on Apple and push errors never reach clients.
+	// Registered before the pending-timeout worker starts so its
+	// "Order not accepted" pushes go out too.
+	pushDeviceHandler := handlers.NewPushDeviceHandler(database)
+	pushSender := push.NewSenderFromSettings(push.Settings{
+		KeyPath:    cfg.APNsKeyPath,
+		KeyID:      cfg.APNsKeyID,
+		TeamID:     cfg.APNsTeamID,
+		BundleID:   cfg.APNsBundleID,
+		UseSandbox: cfg.APNsUseSandbox,
+	}, log.Printf)
+	pushDispatcher := push.NewDispatcher(pushDeviceHandler.Store, pushSender)
+	pushDispatcher.Start()
+	orderHandler.AddOrderEventListener(handlers.PushOrderListener{Dispatcher: pushDispatcher})
 
 	// Pending-order timeout (MO-028/MO-029): every 30s, cancel asap orders
 	// still pending after ORDER_ACCEPT_TIMEOUT_MINUTES (default 10, 0 = off)
@@ -305,6 +325,10 @@ func main() {
 	mux.HandleFunc("PUT "+cfg.APIBasePath+"/order/{orderId}/status", orderHandler.HandleUpdateOrderStatus)
 	mux.HandleFunc("GET "+cfg.APIBasePath+"/location/{locationId}/orders/events", orderHandler.HandleOrderEventsSSE)
 
+	// Push device registration (MO-030, contracts/push-notifications.yaml).
+	mux.HandleFunc("POST "+cfg.APIBasePath+"/push/devices", pushDeviceHandler.HandleRegister)
+	mux.HandleFunc("DELETE "+cfg.APIBasePath+"/push/devices/{token}", pushDeviceHandler.HandleUnregister)
+
 	// Pickup endpoints (MO-010, contracts/pickup.yaml): busy mode / pause
 	// controls, the pickup-time estimate, and scheduled pickup slots.
 	mux.HandleFunc("GET "+cfg.APIBasePath+"/location/{locationId}/pickup-settings", pickupHandler.HandleGetPickupSettings)
@@ -507,6 +531,9 @@ func main() {
 	log.Printf("   - POST   %s/review/{id}/flag - Flag review", cfg.APIBasePath)
 	log.Printf("   - POST   %s/reviews/image-upload - Request review image upload URL", cfg.APIBasePath)
 	log.Printf("   - GET    %s/business/{id}/photos - List aggregated review photos", cfg.APIBasePath)
+	log.Printf("  Push notifications:")
+	log.Printf("   - POST   %s/push/devices - Register/update an APNs device token", cfg.APIBasePath)
+	log.Printf("   - DELETE %s/push/devices/{token} - Unregister a device token", cfg.APIBasePath)
 	log.Printf("  Integrations:")
 	log.Printf("   - POST %s/lightbulb/toggle - Toggle lightbulb state", cfg.APIBasePath)
 	log.Printf("   - GET  %s/govee/devices - List all Govee devices", cfg.APIBasePath)
