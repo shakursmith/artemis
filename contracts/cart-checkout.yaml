@@ -1,7 +1,7 @@
 openapi: 3.0.0
 info:
   title: Artemis Cart and Checkout API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Cart, order, and checkout API for managing customer orders in shop mode.
 
@@ -100,12 +100,201 @@ info:
     `PUT /cart/{cartId}/line-item/{lineItemId}` to change a line's modifiers
     so they match another line does NOT combine the two lines.
 
+    ## Checkout Price Quote (tax, fees, tips)
+
+    The client never calculates tax. Before showing the pay button, the client
+    asks the server for a **price quote**:
+
+    ```
+    POST /cart/{cartId}/quote   { "locationId": "…" }
+    ```
+
+    The quote returns real per-line totals, real tax, fees, the total before
+    tip, and suggested tip amounts. The client shows these numbers as-is and
+    then places the order with `POST /orders { quoteId, tipMinorUnits, … }`.
+    The order is charged exactly what the quote said, plus the tip.
+
+    ```
+    Client                                   Artemis
+      |  POST /cart/{id}/quote {locationId}    |
+      |--------------------------------------->|  TaxProvider.Calculate(lines, location)
+      |  200 CheckoutQuote (expires in 15 min) |  save quote + cartFingerprint
+      |<---------------------------------------|
+      |  customer picks a tip                  |
+      |  POST /orders {quoteId, tipMinorUnits} |
+      |--------------------------------------->|  check quote not expired / used,
+      |                                        |  fingerprint still matches cart
+      |  201 OrderWithItems                    |  total = totalBeforeTip + tip
+      |<---------------------------------------|  payment intent for total
+    ```
+
+    ### Tax providers
+
+    Tax is calculated by a backend `TaxProvider` interface (same pattern as
+    `PaymentProvider` in handlers/payment_stub.go). Which provider is used is
+    a server config choice; the client only sees it in `taxProvider`.
+
+    - **`manual` (default, ships first).** Each location stores its combined
+      sales tax rate (state + county + city + district) from its sales tax
+      permit. Every order is picked up at the store, so tax is based on the
+      store's address and one rate per location is accurate for most cafés.
+      Rates are set with `PUT /location/{locationId}/tax-settings`
+      (contracts/store-info.yaml). The rate used per line depends on the
+      item's `taxCategory` (contracts/product-catalog.yaml):
+
+      | Item.taxCategory | Rate applied |
+      |------------------|--------------|
+      | `prepared_food` (default) | `location.taxRatePercent` |
+      | `grocery` | `location.groceryTaxRatePercent` (default 0) |
+      | `non_taxable` | 0 |
+
+    - **`stripe` (turned on by config once a Stripe account exists).** Uses
+      the Stripe Tax Calculations API. The location's address is sent as the
+      customer address (in-store pickup), each line gets a Stripe tax code
+      mapped from its `taxCategory` (prepared food / food for home
+      consumption / nontaxable — exact `txcd_…` IDs to be confirmed against
+      Stripe's tax code list when the provider is built), and
+      `tax_behavior: exclusive`. The Stripe calculation ID is saved on the
+      quote. After payment succeeds, the server records a Stripe tax
+      transaction from that calculation (reference = order ID) for filing.
+      **Gotcha:** Stripe only calculates tax in places where the account has
+      added a tax registration. Everywhere else it returns 0 tax without an
+      error, so registrations must be set up before switching a location to
+      `stripe`.
+
+    ### Rounding (exact rules)
+
+    All money is integer minor units (cents for USD). Rates are percentages
+    with up to 3 decimals; the server stores them as integer thousandths of a
+    percent ("milli-percent", e.g. 9.5% = 9500) so no floating point is used.
+
+    ```
+    lineSubtotalMinorUnits = (unitPrice + sum(modifier priceDeltas)) * quantity
+    line taxMinorUnits     = floor((lineSubtotal * rateMilliPercent + 50000) / 100000)   # round half-up
+    subtotalMinorUnits     = sum(lines[].lineSubtotalMinorUnits)
+    taxMinorUnits          = sum(lines[].taxMinorUnits)          # NOT recalculated from the subtotal
+    taxBreakdown[].amount  = sum of line tax for lines taxed at that rate
+    feesMinorUnits         = sum(fees[].amountMinorUnits)        # 0 for now
+    totalBeforeTipMinorUnits = subtotal + tax + fees
+    tipSuggestions[].amountMinorUnits = floor((subtotal * percent + 50) / 100)            # round half-up
+    ```
+
+    Tax is rounded **per line**, and every total is a plain sum of lines, so
+    the numbers on screen always add up exactly. `taxBreakdown` has one entry
+    per distinct non-zero rate; lines taxed at 0% do not create an entry. The
+    breakdown amounts always add up to `taxMinorUnits`.
+
+    ### Tips
+
+    - **Tip base = pre-tax subtotal** (tips are on the food, not the tax).
+      Suggestions are 10%, 15%, and 20% of `subtotalMinorUnits`.
+    - Tips are **not taxed** and are not part of `totalBeforeTipMinorUnits`.
+    - The customer may choose a suggestion, a custom amount, or 0. The client
+      sends the chosen amount as `tipMinorUnits` on `POST /orders`.
+    - Limit: `0 <= tipMinorUnits <= max(subtotalMinorUnits, 10000)`, i.e. at
+      most 100% of the subtotal or $100.00 (10000 minor units), whichever is
+      larger. Anything else is 400 `TIP_INVALID`.
+
+    ### Worked example
+
+    Location tax settings: `taxRatePercent: 9.5`, `groceryTaxRatePercent: 0`.
+    Cart: 2 lattes @ $5.25 (`prepared_food`) and 1 bag of beans @ $16.00
+    (`grocery`). Customer picks the 15% tip.
+
+    | Line | Subtotal | Rate | Tax math | Tax |
+    |------|----------|------|----------|-----|
+    | 2 × Latte | 2 × 525 = **1050** | 9.5% | 1050 × 9500 = 9,975,000; + 50,000 = 10,025,000; ÷ 100,000 → 100.25 → floor | **100** |
+    | 1 × Coffee Beans (12 oz) | 1 × 1600 = **1600** | 0% | 0 | **0** |
+
+    ```
+    subtotalMinorUnits       = 1050 + 1600        = 2650   ($26.50)
+    taxMinorUnits            = 100 + 0            =  100   ($1.00)
+    taxBreakdown             = [ { "Sales tax (9.5%)", 9.5, 100 } ]   (0% grocery line adds no entry)
+    feesMinorUnits           =                         0
+    totalBeforeTipMinorUnits = 2650 + 100 + 0     = 2750   ($27.50)
+
+    tipSuggestions (base 2650):
+      10% → floor((2650*10 + 50)/100) = floor(265.5)  = 265  ($2.65)
+      15% → floor((2650*15 + 50)/100) = floor(398.0)  = 398  ($3.98)   # 397.50 rounds half-up
+      20% → floor((2650*20 + 50)/100) = floor(530.5)  = 530  ($5.30)
+
+    POST /orders { quoteId, tipMinorUnits: 398 }
+    totalMinorUnits          = 2750 + 398         = 3148   ($31.48)  ← payment intent amount
+    ```
+
+    The full JSON for this example is on `POST /cart/{cartId}/quote` (200)
+    and `POST /orders` (201) below.
+
+    ### Quote validity (`QUOTE_STALE`)
+
+    A quote is valid for **15 minutes** (`expiresAt`) and can be used for
+    **one** order. The quote saves a `cartFingerprint`: a SHA-256 hex hash of
+    the cart's line items in a fixed order (sorted by line item ID), each with
+    its itemId, quantity, sorted modifier IDs, current unit price, current
+    modifier price deltas, and taxCategory. The fingerprint is opaque; clients
+    must not compute or parse it.
+
+    On `POST /orders`, the server returns **409 `QUOTE_STALE`** if the quote
+    is expired or unknown, was made for a different location, or the cart's
+    current fingerprint no longer matches (an item was added, removed, or
+    changed quantity, or a menu price or tax category changed). The client
+    should request a new quote, show the new numbers, and let the customer
+    confirm again. A change to a location's tax rate does not make an
+    unexpired quote stale; the quoted tax is honored until it expires.
+
+    ### Error codes
+
+    Checkout errors add a machine-readable `code` next to the usual `error`
+    message (`{"error": "...", "code": "QUOTE_STALE"}`). Clients should branch
+    on `code`, never on the message text. `code` is optional in the `Error`
+    schema, so older endpoints that don't send it are unaffected.
+
+    | Endpoint | Status | code | Meaning / client action |
+    |----------|--------|------|--------------------------|
+    | quote | 400 | `INVALID_REQUEST` | Missing/invalid `locationId`, or location belongs to another business |
+    | quote | 404 | `CART_NOT_FOUND` / `LOCATION_NOT_FOUND` | Unknown cart or location |
+    | quote | 409 | `CART_HAS_UNAVAILABLE_ITEMS` | Some lines are unavailable; body lists `unavailableLineItemIds`. Remove them and re-quote |
+    | quote | 422 | `CART_EMPTY` | Cart has no line items |
+    | quote | 502 | `TAX_UNAVAILABLE` | Tax provider failed, or the location has no tax rate set. **Block payment**; never guess tax. Retry is OK |
+    | orders | 400 | `TIP_INVALID` | Tip negative, not an integer, or above the limit |
+    | orders | 400 | `QUOTE_CART_MISMATCH` | `quoteId` belongs to a different cart (client bug) |
+    | orders | 400 | `QUOTE_REQUIRED` | `quoteId` missing — only after the fallback period ends (see below) |
+    | orders | 409 | `QUOTE_STALE` | Expired/unknown quote, different location, or cart changed. Re-quote |
+    | orders | 409 | `QUOTE_ALREADY_USED` | An order was already placed with this quote (double submit) |
+    | orders | 409 | `CART_HAS_UNAVAILABLE_ITEMS` | Same as quote (fallback path only) |
+    | orders | 422 | `CART_EMPTY` | Cart has no line items |
+    | orders | 502 | `TAX_UNAVAILABLE` | Fallback path only: tax provider failed |
+
+    ### Rollout and deprecation (quoteId optional for one release)
+
+    To stay backwards compatible while Apollo updates, `quoteId` on
+    `POST /orders` is **optional for one release**:
+
+    - **With `quoteId`:** the new behavior above. The order uses the quote's
+      saved lines, tax, breakdown, and fees.
+    - **Without `quoteId` (deprecated):** the server calculates tax itself at
+      order time using the same `TaxProvider` and rounding rules as a quote
+      (no longer the hardcoded 9%). `tipMinorUnits` is still accepted (default
+      0). The response includes the header `Deprecation: true` so old clients
+      can be found in logs.
+    - **Next release:** `quoteId` becomes required and a missing `quoteId`
+      returns 400 `QUOTE_REQUIRED`.
+
+    Existing locations are backfilled with `taxRatePercent: 9.0` (today's
+    hardcoded rate) so totals don't change at rollout until an owner sets the
+    real rate.
+
     ## Order Model
 
     Orders are created from carts. When an order is placed, the cart's line items
     are snapshotted into the order (not references, since menu items may change).
-    Orders include pricing (subtotal, tax, total), order type (order-ahead or ASAP),
-    and payment information.
+    Orders include pricing (subtotal, tax, fees, tip, total), the tax breakdown
+    and which tax provider calculated it, order type (order-ahead or ASAP), and
+    payment information.
+
+    ```
+    totalMinorUnits = subtotalMinorUnits + taxMinorUnits + feesMinorUnits + tipMinorUnits
+    ```
 
     ## Order Types
 
@@ -215,7 +404,12 @@ info:
     - `status` (enum: pending, confirmed, preparing, ready, completed, cancelled)
     - `subtotal_minor_units` (integer)
     - `tax_minor_units` (integer)
-    - `total_minor_units` (integer)
+    - `fees_minor_units` (integer, default 0) — added in MO-017
+    - `tip_minor_units` (integer, default 0) — added in MO-017
+    - `total_minor_units` (integer, subtotal + tax + fees + tip)
+    - `tax_breakdown` (TEXT, JSON array of TaxBreakdownEntry, default '[]') — added in MO-017
+    - `tax_provider` (string, nullable: manual, stripe; NULL for orders placed before MO-017)
+    - `quote_id` (UUID, nullable, unique — enforces one order per quote) — added in MO-017
     - `currency_code` (string, ISO 4217)
     - `payment_provider` (string: stripe, square, stub)
     - `payment_intent_id` (string)
@@ -224,6 +418,25 @@ info:
     - `updated_at` (timestamp)
     - Index on (location_id, status) for kiosk queries
     - Index on (customer_id, created_at) for customer order history
+
+    ### checkout_quotes (added in MO-017)
+    - `id` (UUID, primary key) — the `quoteId`
+    - `cart_id` (UUID, foreign key to carts table, cascading delete)
+    - `location_id` (UUID, foreign key to locations table)
+    - `cart_fingerprint` (string, SHA-256 hex)
+    - `currency_code` (string, ISO 4217)
+    - `subtotal_minor_units`, `tax_minor_units`, `fees_minor_units`,
+      `total_before_tip_minor_units` (integers)
+    - `lines` (TEXT, JSON array of QuoteLine — what the order will use)
+    - `tax_breakdown` (TEXT, JSON array of TaxBreakdownEntry)
+    - `fees` (TEXT, JSON array of QuoteFee)
+    - `tax_provider` (string: manual, stripe)
+    - `provider_calculation_id` (string, nullable — Stripe tax calculation ID)
+    - `expires_at` (timestamp, created_at + 15 minutes)
+    - `used_at` (timestamp, nullable — set when an order is placed with it)
+    - `created_at` (timestamp)
+    - Expired quotes can be deleted by a cleanup job; an unknown quoteId is
+      treated the same as an expired one (409 QUOTE_STALE).
 
     ### order_line_items
     - `id` (UUID, primary key)
@@ -274,10 +487,51 @@ components:
         error:
           type: string
           description: Human-readable error message
+        code:
+          type: string
+          description: |
+            Machine-readable error code (added in MO-017). Sent by the quote
+            and order-creation endpoints; other endpoints may omit it. Clients
+            should branch on `code`, not on the `error` text. See "Error codes"
+            in the API description for the full list.
+          enum:
+            - INVALID_REQUEST
+            - CART_NOT_FOUND
+            - LOCATION_NOT_FOUND
+            - CART_EMPTY
+            - CART_HAS_UNAVAILABLE_ITEMS
+            - TAX_UNAVAILABLE
+            - TIP_INVALID
+            - QUOTE_REQUIRED
+            - QUOTE_CART_MISMATCH
+            - QUOTE_STALE
+            - QUOTE_ALREADY_USED
+          example: "QUOTE_STALE"
       required:
         - error
       example:
         error: "Cart not found"
+
+    UnavailableItemsError:
+      description: |
+        409 CART_HAS_UNAVAILABLE_ITEMS body. Lists the cart lines that must be
+        removed before a quote (or order) can be made.
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          properties:
+            unavailableLineItemIds:
+              type: array
+              items:
+                type: string
+                format: uuid
+              description: IDs of the cart line items whose isAvailable is false
+          required:
+            - unavailableLineItemIds
+      example:
+        error: "Some items in your cart are no longer available"
+        code: "CART_HAS_UNAVAILABLE_ITEMS"
+        unavailableLineItemIds: ["d1e2f3a4-b5c6-7890-def1-234567890123"]
 
     # ===========================================================================
     # Cart Models
@@ -522,6 +776,243 @@ components:
             - currencyCode
 
     # ===========================================================================
+    # Checkout Quote Models (MO-017)
+    # ===========================================================================
+
+    TaxCategory:
+      type: string
+      enum: [prepared_food, grocery, non_taxable]
+      description: |
+        How an item is taxed. Mirrors Item.taxCategory in
+        contracts/product-catalog.yaml (copied here so this file stands alone).
+        - prepared_food: location.taxRatePercent (default)
+        - grocery: location.groceryTaxRatePercent (e.g. bagged beans)
+        - non_taxable: 0
+      example: "prepared_food"
+
+    CreateQuoteRequest:
+      type: object
+      description: Request a checkout price quote for a cart at a pickup location.
+      properties:
+        locationId:
+          type: string
+          format: uuid
+          description: |
+            Pickup location. Must belong to the cart's business. Tax is
+            calculated for this location's address/rates.
+          example: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+      required:
+        - locationId
+
+    QuoteLine:
+      type: object
+      description: |
+        One cart line as priced by the quote. There is one QuoteLine per cart
+        line item (a quote can't be made while any line is unavailable).
+      properties:
+        lineItemId:
+          type: string
+          format: uuid
+          description: The cart line item ID this line prices
+          example: "d1e2f3a4-b5c6-7890-def1-234567890123"
+        itemName:
+          type: string
+          description: Current catalog name of the item
+          example: "Latte"
+        quantity:
+          type: integer
+          minimum: 1
+          example: 2
+        taxCategory:
+          $ref: '#/components/schemas/TaxCategory'
+        lineSubtotalMinorUnits:
+          type: integer
+          description: |
+            (unit price + sum of modifier price deltas) * quantity, before tax.
+            Same value as CartLineItem.lineTotalMinorUnits.
+          example: 1050
+        taxMinorUnits:
+          type: integer
+          minimum: 0
+          description: Tax for this line, rounded half-up to a whole minor unit
+          example: 100
+      required:
+        - lineItemId
+        - itemName
+        - quantity
+        - taxCategory
+        - lineSubtotalMinorUnits
+        - taxMinorUnits
+
+    TaxBreakdownEntry:
+      type: object
+      description: |
+        One row of the tax summary shown to the customer. With the manual
+        provider there is one entry per distinct non-zero rate. With Stripe,
+        entries follow Stripe's tax breakdown (may be one per jurisdiction).
+        Entries always sum to the quote's / order's taxMinorUnits.
+      properties:
+        label:
+          type: string
+          description: |
+            Display label. Manual provider uses "Sales tax (<rate>%)" for
+            prepared food and "Sales tax – grocery (<rate>%)" for grocery,
+            with trailing zeros trimmed from the rate.
+          example: "Sales tax (9.5%)"
+        ratePercent:
+          type: number
+          description: Rate as a percentage, up to 3 decimals
+          example: 9.5
+        amountMinorUnits:
+          type: integer
+          minimum: 0
+          description: Sum of line tax for lines taxed at this rate
+          example: 100
+      required:
+        - label
+        - ratePercent
+        - amountMinorUnits
+
+    QuoteFee:
+      type: object
+      description: |
+        A service fee line. Reserved for future use: always an empty array
+        for now. Fees are part of totalBeforeTip and are not taxed unless a
+        future ticket says otherwise.
+      properties:
+        code:
+          type: string
+          description: Stable identifier for the fee
+          example: "service_fee"
+        label:
+          type: string
+          example: "Service fee"
+        amountMinorUnits:
+          type: integer
+          minimum: 0
+          example: 0
+      required:
+        - code
+        - label
+        - amountMinorUnits
+
+    TipSuggestion:
+      type: object
+      description: A suggested tip, calculated on the pre-tax subtotal.
+      properties:
+        percent:
+          type: integer
+          enum: [10, 15, 20]
+          example: 15
+        amountMinorUnits:
+          type: integer
+          minimum: 0
+          description: floor((subtotalMinorUnits * percent + 50) / 100), i.e. rounded half-up
+          example: 398
+      required:
+        - percent
+        - amountMinorUnits
+
+    CheckoutQuote:
+      type: object
+      description: |
+        Server-calculated price for a cart at a location, valid for 15 minutes
+        and usable for one order. Pass `id` as `quoteId` to POST /orders.
+        See "Checkout Price Quote" and "Rounding" in the API description.
+      properties:
+        quoteId:
+          type: string
+          format: uuid
+          example: "9f8e7d6c-5b4a-4321-9876-0fedcba98765"
+        cartId:
+          type: string
+          format: uuid
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        locationId:
+          type: string
+          format: uuid
+          example: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+        expiresAt:
+          type: string
+          format: date-time
+          description: 15 minutes after the quote was made
+          example: "2026-12-05T18:15:00Z"
+        lines:
+          type: array
+          items:
+            $ref: '#/components/schemas/QuoteLine'
+        subtotalMinorUnits:
+          type: integer
+          description: Sum of lines[].lineSubtotalMinorUnits
+          example: 2650
+        taxMinorUnits:
+          type: integer
+          description: Sum of lines[].taxMinorUnits
+          example: 100
+        taxBreakdown:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaxBreakdownEntry'
+        feesMinorUnits:
+          type: integer
+          description: Sum of fees[].amountMinorUnits. Always 0 for now.
+          example: 0
+        fees:
+          type: array
+          description: Always empty for now (reserved for service fees)
+          items:
+            $ref: '#/components/schemas/QuoteFee'
+        totalBeforeTipMinorUnits:
+          type: integer
+          description: subtotal + tax + fees
+          example: 2750
+        tipSuggestions:
+          type: array
+          description: 10%, 15%, and 20% of subtotalMinorUnits, in that order
+          items:
+            $ref: '#/components/schemas/TipSuggestion'
+        maxTipMinorUnits:
+          type: integer
+          description: |
+            Largest tip POST /orders will accept: max(subtotalMinorUnits, 10000).
+            Lets the client validate a custom tip before submitting.
+          example: 10000
+        currencyCode:
+          type: string
+          description: ISO 4217 currency code (the cart's currency)
+          example: "USD"
+        taxProvider:
+          type: string
+          enum: [manual, stripe]
+          description: Which TaxProvider calculated the tax
+          example: "manual"
+        cartFingerprint:
+          type: string
+          description: |
+            Opaque SHA-256 hex hash of the cart contents and prices at quote
+            time. Used by the server to detect a changed cart (409
+            QUOTE_STALE). Clients may compare two fingerprints for equality
+            but must not compute or parse them.
+          example: "3b1f0c9a5e2d4f6a8b7c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c"
+      required:
+        - quoteId
+        - cartId
+        - locationId
+        - expiresAt
+        - lines
+        - subtotalMinorUnits
+        - taxMinorUnits
+        - taxBreakdown
+        - feesMinorUnits
+        - fees
+        - totalBeforeTipMinorUnits
+        - tipSuggestions
+        - maxTipMinorUnits
+        - currencyCode
+        - taxProvider
+        - cartFingerprint
+
+    # ===========================================================================
     # Order Models
     # ===========================================================================
 
@@ -572,11 +1063,42 @@ components:
           example: 3490
         taxMinorUnits:
           type: integer
-          description: Tax in minor currency units
+          description: |
+            Tax in minor currency units. Copied from the quote (sum of per-line
+            tax). Orders placed before MO-017 used a flat 9% of the subtotal.
           example: 314
+        taxBreakdown:
+          type: array
+          description: |
+            Tax summary copied from the quote (added in MO-017). Empty array
+            for orders placed before MO-017.
+          items:
+            $ref: '#/components/schemas/TaxBreakdownEntry'
+        taxProvider:
+          type: string
+          enum: [manual, stripe]
+          nullable: true
+          description: |
+            Which TaxProvider calculated the tax (added in MO-017). null for
+            orders placed before MO-017.
+          example: "manual"
+        feesMinorUnits:
+          type: integer
+          description: Service fees (added in MO-017). Always 0 for now.
+          example: 0
+        tipMinorUnits:
+          type: integer
+          minimum: 0
+          description: |
+            Tip chosen by the customer (added in MO-017). Not taxed. 0 for
+            orders placed before MO-017 or with no tip.
+          example: 0
         totalMinorUnits:
           type: integer
-          description: Total in minor currency units (subtotal + tax)
+          description: |
+            Amount charged, in minor currency units:
+            subtotal + tax + fees + tip. The payment intent is created for
+            exactly this amount.
           example: 3804
         currencyCode:
           type: string
@@ -614,6 +1136,9 @@ components:
         - status
         - subtotalMinorUnits
         - taxMinorUnits
+        - taxBreakdown
+        - feesMinorUnits
+        - tipMinorUnits
         - totalMinorUnits
         - currencyCode
         - paymentProvider
@@ -813,6 +1338,30 @@ components:
           type: string
           description: Payment intent ID from provider (stub generates one if omitted)
           example: "pi_stub_123456789"
+        quoteId:
+          type: string
+          format: uuid
+          description: |
+            Quote from POST /cart/{cartId}/quote (added in MO-017). Must be
+            unexpired, unused, for this cart and location, and the cart must
+            not have changed since (else 409 QUOTE_STALE).
+
+            **Optional for one release only (deprecated when omitted).**
+            Without it the server calculates tax itself at order time and adds
+            a `Deprecation: true` response header. In the next release it
+            becomes required (400 QUOTE_REQUIRED). New clients must always
+            send it.
+          example: "9f8e7d6c-5b4a-4321-9876-0fedcba98765"
+        tipMinorUnits:
+          type: integer
+          minimum: 0
+          default: 0
+          description: |
+            Tip in minor units (added in MO-017). Not taxed. Must be
+            0 <= tip <= max(subtotalMinorUnits, 10000) (100% of the subtotal
+            or $100, whichever is larger), else 400 TIP_INVALID. The quote's
+            maxTipMinorUnits gives the limit.
+          example: 398
       required:
         - cartId
         - locationId
@@ -1228,6 +1777,145 @@ paths:
                 $ref: '#/components/schemas/Error'
 
   # =============================================================================
+  # Checkout Quote (Customer) — MO-017
+  # =============================================================================
+
+  /cart/{cartId}/quote:
+    post:
+      summary: Get a checkout price quote (real tax, fees, tip suggestions)
+      description: |
+        Prices the cart for pickup at `locationId`: per-line subtotals and
+        tax, tax breakdown, fees, total before tip, and tip suggestions. The
+        client shows these numbers as-is and never calculates tax itself.
+
+        Each call makes a **new** quote (valid 15 minutes, usable once) and
+        does not change the cart. Re-quote whenever the cart changes, the
+        location changes, the quote expires, or POST /orders returns 409
+        QUOTE_STALE.
+
+        If this returns 502 TAX_UNAVAILABLE, the client must block payment
+        (show a retry) rather than estimate tax.
+
+        See "Checkout Price Quote", "Rounding", and "Error codes" in the API
+        description. The 200 example is the worked example (2 lattes @ $5.25
+        + 1 bag of beans @ $16 grocery, 9.5% / 0%).
+      operationId: createCheckoutQuote
+      tags:
+        - Customer - Checkout
+      parameters:
+        - name: cartId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Cart ID
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateQuoteRequest'
+            example:
+              locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+      responses:
+        '200':
+          description: Quote created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckoutQuote'
+              example:
+                quoteId: "9f8e7d6c-5b4a-4321-9876-0fedcba98765"
+                cartId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+                expiresAt: "2026-12-05T18:15:00Z"
+                lines:
+                  - lineItemId: "d1e2f3a4-b5c6-7890-def1-234567890123"
+                    itemName: "Latte"
+                    quantity: 2
+                    taxCategory: "prepared_food"
+                    lineSubtotalMinorUnits: 1050
+                    taxMinorUnits: 100
+                  - lineItemId: "d3e4f5a6-b7c8-9012-def3-456789012345"
+                    itemName: "Coffee Beans (12 oz)"
+                    quantity: 1
+                    taxCategory: "grocery"
+                    lineSubtotalMinorUnits: 1600
+                    taxMinorUnits: 0
+                subtotalMinorUnits: 2650
+                taxMinorUnits: 100
+                taxBreakdown:
+                  - label: "Sales tax (9.5%)"
+                    ratePercent: 9.5
+                    amountMinorUnits: 100
+                feesMinorUnits: 0
+                fees: []
+                totalBeforeTipMinorUnits: 2750
+                tipSuggestions:
+                  - percent: 10
+                    amountMinorUnits: 265
+                  - percent: 15
+                    amountMinorUnits: 398
+                  - percent: 20
+                    amountMinorUnits: 530
+                maxTipMinorUnits: 10000
+                currencyCode: "USD"
+                taxProvider: "manual"
+                cartFingerprint: "3b1f0c9a5e2d4f6a8b7c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c"
+        '400':
+          description: Missing/invalid locationId, or the location belongs to a different business than the cart
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "locationId is required"
+                code: "INVALID_REQUEST"
+        '404':
+          description: Cart or location not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "Cart not found"
+                code: "CART_NOT_FOUND"
+        '409':
+          description: The cart has unavailable items. Remove them and re-quote.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnavailableItemsError'
+        '422':
+          description: The cart is empty
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "Cart is empty"
+                code: "CART_EMPTY"
+        '500':
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: |
+            Tax could not be calculated: the tax provider failed or timed out,
+            or the location has no tax rate configured. The client must block
+            payment and offer a retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "Tax could not be calculated. Please try again."
+                code: "TAX_UNAVAILABLE"
+
+  # =============================================================================
   # Order Endpoints (Customer)
   # =============================================================================
 
@@ -1235,9 +1923,24 @@ paths:
     post:
       summary: Create an order from a cart
       description: |
-        Creates an order from the cart, snapshots line items, calculates totals,
-        and processes payment. The cart is cleared after the order is created.
-        Returns the created order with line items.
+        Creates an order from the cart, snapshots line items, and processes
+        payment. The cart is cleared after the order is created. Returns the
+        created order with line items.
+
+        **With `quoteId` (MO-017):** the server checks the quote (exists, not
+        expired, not used, same cart and location, cart fingerprint still
+        matches) and uses its saved subtotal, tax, breakdown, and fees. It
+        validates `tipMinorUnits`, then sets
+        `totalMinorUnits = totalBeforeTipMinorUnits + tipMinorUnits` and
+        creates the payment intent for that amount. The quote is marked used.
+        If the Stripe tax provider was used, a Stripe tax transaction is
+        recorded after payment succeeds.
+
+        **Without `quoteId` (deprecated, one release only):** the server
+        calculates tax at order time with the same TaxProvider and rounding as
+        a quote, adds the tip, and returns a `Deprecation: true` header.
+
+        See "Error codes" and "Rollout and deprecation" in the API description.
       tags:
         - Customer - Orders
       requestBody:
@@ -1246,31 +1949,127 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/CreateOrderRequest'
+            example:
+              cartId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+              locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+              orderType: "asap"
+              paymentProvider: "stub"
+              quoteId: "9f8e7d6c-5b4a-4321-9876-0fedcba98765"
+              tipMinorUnits: 398
       responses:
         '201':
-          description: Order created
+          description: |
+            Order created. Example continues the worked example: quote total
+            before tip 2750 + 15% tip 398 = 3148 charged.
+          headers:
+            Deprecation:
+              description: |
+                Present with value `true` only when the request omitted
+                `quoteId` (deprecated fallback path).
+              schema:
+                type: string
+                example: "true"
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/OrderWithItems'
+              example:
+                id: "f1a2b3c4-d5e6-7890-fab1-234567890123"
+                customerId: "c1d2e3f4-a5b6-7890-cdef-123456789012"
+                businessId: "b1c2d3e4-f5a6-7890-bcde-f12345678901"
+                locationId: "b4d6f9c8-5e83-4c2f-8b9e-3d7f9e5c8a6d"
+                orderType: "asap"
+                status: "pending"
+                subtotalMinorUnits: 2650
+                taxMinorUnits: 100
+                taxBreakdown:
+                  - label: "Sales tax (9.5%)"
+                    ratePercent: 9.5
+                    amountMinorUnits: 100
+                taxProvider: "manual"
+                feesMinorUnits: 0
+                tipMinorUnits: 398
+                totalMinorUnits: 3148
+                currencyCode: "USD"
+                paymentProvider: "stub"
+                paymentIntentId: "pi_stub_123456789"
+                paymentStatus: "captured"
+                lineItems:
+                  - id: "g1h2i3j4-k5l6-7890-ghi1-234567890123"
+                    orderId: "f1a2b3c4-d5e6-7890-fab1-234567890123"
+                    itemId: "c3d4e5f6-a7b8-9012-cdef-123456789012"
+                    itemName: "Latte"
+                    itemPriceMinorUnits: 525
+                    quantity: 2
+                    modifiers: []
+                    lineItemTotalMinorUnits: 1050
+                    createdAt: "2026-12-05T18:02:10Z"
+                  - id: "g2h3i4j5-k6l7-8901-ghi2-345678901234"
+                    orderId: "f1a2b3c4-d5e6-7890-fab1-234567890123"
+                    itemId: "c4d5e6f7-a8b9-0123-cdef-234567890123"
+                    itemName: "Coffee Beans (12 oz)"
+                    itemPriceMinorUnits: 1600
+                    quantity: 1
+                    modifiers: []
+                    lineItemTotalMinorUnits: 1600
+                    createdAt: "2026-12-05T18:02:10Z"
+                createdAt: "2026-12-05T18:02:10Z"
+                updatedAt: "2026-12-05T18:02:10Z"
         '400':
-          description: Invalid request or payment failed
+          description: |
+            Invalid request or payment failed. Codes: TIP_INVALID,
+            QUOTE_CART_MISMATCH, QUOTE_REQUIRED (after the fallback period),
+            INVALID_REQUEST.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+              example:
+                error: "tipMinorUnits must be between 0 and 10000"
+                code: "TIP_INVALID"
         '404':
           description: Cart not found
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '409':
+          description: |
+            QUOTE_STALE (quote expired/unknown, different location, or cart
+            changed — re-quote), QUOTE_ALREADY_USED (double submit), or
+            CART_HAS_UNAVAILABLE_ITEMS (fallback path only; body is
+            UnavailableItemsError).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "Your cart changed since the price was calculated. Please review the updated total."
+                code: "QUOTE_STALE"
+        '422':
+          description: The cart is empty
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "Cart is empty"
+                code: "CART_EMPTY"
         '500':
           description: Server error
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          description: Fallback path only (no quoteId) — tax provider failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "Tax could not be calculated. Please try again."
+                code: "TAX_UNAVAILABLE"
 
   /order/{orderId}:
     get:
