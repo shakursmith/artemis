@@ -96,6 +96,11 @@ func TestCreateOrder_ASAPOrder(t *testing.T) {
 	if order.OrderType != "asap" {
 		t.Errorf("expected orderType 'asap', got %s", order.OrderType)
 	}
+	// MO-024: the confirmation carries the same summary fields as the list.
+	if order.BusinessName != "Test Burger Joint" || order.LocationName != "Main Street" || order.ItemCount != 1 {
+		t.Errorf("summary fields: business=%q location=%q itemCount=%d",
+			order.BusinessName, order.LocationName, order.ItemCount)
+	}
 	if order.Status != "pending" {
 		t.Errorf("expected status 'pending', got %s", order.Status)
 	}
@@ -942,4 +947,373 @@ func TestCreateOrder_ManualProviderRecordsNothing(t *testing.T) {
 	if len(manual.recorded) != 0 {
 		t.Errorf("manual provider should record nothing, got %v", manual.recorded)
 	}
+}
+
+// =============================================================================
+// GET /api/customer/{customerId}/orders — Orders screen list (MO-024)
+// =============================================================================
+
+// listFixture seeds a customer with orders at known times so ordering and
+// paging can be asserted exactly.
+type listFixture struct {
+	h          *OrderHandler
+	db         *sql.DB
+	customerID string
+	otherID    string
+	businessID string
+	locationID string
+	itemID     string
+	base       time.Time
+}
+
+func newListFixture(t *testing.T) *listFixture {
+	t.Helper()
+	h, database := setupTestOrderHandler(t)
+	customer, _ := db.CreateCustomer(database, "Robin")
+	other, _ := db.CreateCustomer(database, "Sam")
+	business, _ := db.CreateBusiness(database, "Brew & Bytes Coffee", nil)
+	location, _ := db.CreateLocation(database, business.ID, "Downtown", nil)
+	mustExec(t, database, `UPDATE locations SET street = '123 Main St', street2 = 'Suite 4',
+		city = 'Springfield', state = 'IL', postal_code = '62701' WHERE id = ?`, location.ID)
+	menu, _ := db.CreateProductMenu(database, business.ID, "Menu", nil, true, 0)
+	cat, _ := db.CreateCategory(database, menu.ID, "Drinks", nil, true, 0)
+	item, _ := db.CreateItem(database, cat.ID, "Latte", nil, 500, "USD", nil, nil, true, false, 0)
+	return &listFixture{h: h, db: database, customerID: customer.ID, otherID: other.ID,
+		businessID: business.ID, locationID: location.ID, itemID: item.ID,
+		base: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)}
+}
+
+// seedOrder inserts an order created `minutes` after base, with the given
+// status, optional pickup time, and one line per quantity in qtys.
+func (f *listFixture) seedOrder(t *testing.T, id, customerID, status string, minutes int, pickup *time.Time, qtys ...int) {
+	t.Helper()
+	created := f.base.Add(time.Duration(minutes) * time.Minute)
+	orderType := "asap"
+	if pickup != nil {
+		orderType = "order-ahead"
+	}
+	mustExec(t, f.db, `INSERT INTO orders (id, customer_id, business_id, location_id, order_type, requested_pickup_time,
+		status, subtotal_minor_units, tax_minor_units, total_minor_units, payment_provider, payment_intent_id,
+		payment_status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 500, 0, 500, 'stub', 'pi', 'captured', ?, ?)`,
+		id, customerID, f.businessID, f.locationID, orderType, pickup, status, created, created)
+	for i, q := range qtys {
+		mustExec(t, f.db, `INSERT INTO order_line_items (id, order_id, item_id, item_name, item_price_minor_units,
+			quantity, line_item_total_minor_units, created_at) VALUES (?, ?, ?, 'Latte', 500, ?, ?, ?)`,
+			id+"-li"+strconv.Itoa(i), id, f.itemID, q, 500*q, created)
+	}
+}
+
+// list calls the handler with a raw query string and returns the recorder.
+func (f *listFixture) list(t *testing.T, customerID, query string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api/customer/"+customerID+"/orders?"+query, nil)
+	req.SetPathValue("customerId", customerID)
+	w := httptest.NewRecorder()
+	f.h.HandleListCustomerOrders(w, req)
+	return w
+}
+
+// listArray expects a 200 bare-array response and returns the order IDs.
+func (f *listFixture) listArray(t *testing.T, query string) ([]string, []orderWithItemsResponse) {
+	t.Helper()
+	w := f.list(t, f.customerID, query)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET ?%s: status %d: %s", query, w.Code, w.Body.String())
+	}
+	var orders []orderWithItemsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &orders); err != nil {
+		t.Fatalf("GET ?%s: expected a JSON array: %v (%s)", query, err, w.Body.String())
+	}
+	return orderIDs(orders), orders
+}
+
+// listPage expects a 200 envelope response.
+func (f *listFixture) listPage(t *testing.T, query string) ([]string, *string) {
+	t.Helper()
+	w := f.list(t, f.customerID, query)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET ?%s: status %d: %s", query, w.Code, w.Body.String())
+	}
+	var page struct {
+		Orders     []orderWithItemsResponse `json:"orders"`
+		NextCursor *string                  `json:"nextCursor"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+		t.Fatalf("GET ?%s: expected an envelope: %v (%s)", query, err, w.Body.String())
+	}
+	if page.Orders == nil {
+		t.Fatalf("GET ?%s: orders must be [], not null/missing: %s", query, w.Body.String())
+	}
+	return orderIDs(page.Orders), page.NextCursor
+}
+
+func orderIDs(orders []orderWithItemsResponse) []string {
+	ids := []string{}
+	for _, o := range orders {
+		ids = append(ids, o.ID)
+	}
+	return ids
+}
+
+// seedMixed: two active orders (with pickup times that invert creation
+// order) and three past orders, plus one order for another customer.
+func (f *listFixture) seedMixed(t *testing.T) {
+	soon := f.base.Add(30 * time.Minute)
+	later := f.base.Add(90 * time.Minute)
+	f.seedOrder(t, "past-1", f.customerID, "completed", 1, nil, 1)
+	f.seedOrder(t, "past-2", f.customerID, "cancelled", 2, nil, 1)
+	f.seedOrder(t, "past-3", f.customerID, "completed", 3, nil, 2, 1)
+	f.seedOrder(t, "active-later", f.customerID, "pending", 4, &later, 1)
+	f.seedOrder(t, "active-soon", f.customerID, "ready", 5, &soon, 3)
+	f.seedOrder(t, "other-cust", f.otherID, "pending", 6, nil, 1)
+}
+
+func TestListCustomerOrders_ScopeAndStatusFilters(t *testing.T) {
+	f := newListFixture(t)
+	f.seedMixed(t)
+
+	tests := []struct {
+		name  string
+		query string
+		want  []string
+	}{
+		// Legacy (no new params): newest first, exactly as before.
+		{"legacy no params", "", []string{"active-soon", "active-later", "past-3", "past-2", "past-1"}},
+		{"legacy status", "status=completed", []string{"past-3", "past-1"}},
+		// Active: soonest pickup first, not creation order.
+		{"scope active", "scope=active", []string{"active-soon", "active-later"}},
+		{"scope past", "scope=past", []string{"past-3", "past-2", "past-1"}},
+		// all = active first (soonest pickup), then past newest first.
+		{"scope all", "scope=all", []string{"active-soon", "active-later", "past-3", "past-2", "past-1"}},
+		{"empty scope means all", "scope=", []string{"active-soon", "active-later", "past-3", "past-2", "past-1"}},
+		// status wins over scope, even when they contradict.
+		{"status overrides scope", "scope=active&status=cancelled", []string{"past-2"}},
+		{"status within scope", "scope=past&status=completed", []string{"past-3", "past-1"}},
+		{"unknown status matches nothing", "scope=all&status=bogus", []string{}},
+		{"businessId filter still works", "scope=all&businessId=nope", []string{}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _ := f.listArray(t, tc.query)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("?%s: got %v, want %v", tc.query, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestListCustomerOrders_BadParams(t *testing.T) {
+	f := newListFixture(t)
+	for _, q := range []string{"scope=soon", "limit=0", "limit=-1", "limit=abc", "cursor=!!!", "cursor=bm9waXBl"} {
+		t.Run(q, func(t *testing.T) {
+			if w := f.list(t, f.customerID, q); w.Code != http.StatusBadRequest {
+				t.Errorf("?%s: expected 400, got %d: %s", q, w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestListCustomerOrders_PagingPastOrders(t *testing.T) {
+	f := newListFixture(t)
+	for i := 1; i <= 5; i++ {
+		f.seedOrder(t, "p"+strconv.Itoa(i), f.customerID, "completed", i, nil, 1)
+	}
+
+	ids, next := f.listPage(t, "scope=past&limit=2")
+	if !reflect.DeepEqual(ids, []string{"p5", "p4"}) || next == nil {
+		t.Fatalf("page 1: got %v next=%v", ids, next)
+	}
+
+	// New orders arriving between pages must not shift later pages.
+	f.seedOrder(t, "p6", f.customerID, "completed", 10, nil, 1)
+	f.seedOrder(t, "p7", f.customerID, "cancelled", 11, nil, 1)
+
+	ids, next = f.listPage(t, "scope=past&limit=2&cursor="+*next)
+	if !reflect.DeepEqual(ids, []string{"p3", "p2"}) || next == nil {
+		t.Fatalf("page 2: got %v next=%v", ids, next)
+	}
+	ids, next = f.listPage(t, "scope=past&limit=2&cursor="+*next)
+	if !reflect.DeepEqual(ids, []string{"p1"}) || next != nil {
+		t.Fatalf("page 3: got %v next=%v (want [p1], nil)", ids, next)
+	}
+}
+
+func TestListCustomerOrders_PagingTiesOnCreatedAt(t *testing.T) {
+	// Same created_at for every order: the id tiebreaker keeps paging exact.
+	f := newListFixture(t)
+	for _, id := range []string{"a", "b", "c", "d", "e"} {
+		f.seedOrder(t, id, f.customerID, "completed", 0, nil, 1)
+	}
+	var all []string
+	query := "scope=past&limit=2"
+	for range 5 {
+		ids, next := f.listPage(t, query)
+		all = append(all, ids...)
+		if next == nil {
+			break
+		}
+		query = "scope=past&limit=2&cursor=" + *next
+	}
+	if want := []string{"e", "d", "c", "b", "a"}; !reflect.DeepEqual(all, want) {
+		t.Errorf("got %v, want %v", all, want)
+	}
+}
+
+func TestListCustomerOrders_ScopeAllPagingKeepsAllActive(t *testing.T) {
+	f := newListFixture(t)
+	f.seedMixed(t)
+
+	// limit=1 must not cut off either active order on the first page.
+	ids, next := f.listPage(t, "limit=1")
+	if want := []string{"active-soon", "active-later", "past-3"}; !reflect.DeepEqual(ids, want) || next == nil {
+		t.Fatalf("page 1: got %v next=%v, want %v + cursor", ids, next, want)
+	}
+	// Later pages contain only past orders.
+	ids, next = f.listPage(t, "limit=1&cursor="+*next)
+	if !reflect.DeepEqual(ids, []string{"past-2"}) || next == nil {
+		t.Fatalf("page 2: got %v next=%v", ids, next)
+	}
+	ids, next = f.listPage(t, "limit=1&cursor="+*next)
+	if !reflect.DeepEqual(ids, []string{"past-1"}) || next != nil {
+		t.Fatalf("page 3: got %v next=%v", ids, next)
+	}
+
+	// scope=active with a limit: all active orders, no further pages.
+	ids, next = f.listPage(t, "scope=active&limit=1")
+	if !reflect.DeepEqual(ids, []string{"active-soon", "active-later"}) || next != nil {
+		t.Errorf("scope=active&limit=1: got %v next=%v", ids, next)
+	}
+}
+
+func TestListCustomerOrders_NamesAndItemCount(t *testing.T) {
+	f := newListFixture(t)
+	f.seedMixed(t)
+
+	_, orders := f.listArray(t, "scope=past")
+	o := orders[0] // past-3: lines of 2 + 1
+	if o.ID != "past-3" {
+		t.Fatalf("expected past-3 first, got %s", o.ID)
+	}
+	if o.BusinessName != "Brew & Bytes Coffee" || o.LocationName != "Downtown" {
+		t.Errorf("names: got %q / %q", o.BusinessName, o.LocationName)
+	}
+	if o.LocationAddress == nil || *o.LocationAddress != "123 Main St, Suite 4, Springfield, IL 62701" {
+		t.Errorf("locationAddress: got %v", o.LocationAddress)
+	}
+	if o.ItemCount != 3 {
+		t.Errorf("itemCount: got %d, want 3", o.ItemCount)
+	}
+	if o.StatusUpdatedAt == "" || o.StatusUpdatedAt != o.UpdatedAt {
+		t.Errorf("statusUpdatedAt %q should equal updatedAt %q", o.StatusUpdatedAt, o.UpdatedAt)
+	}
+
+	// The single-order GET returns the same summary fields.
+	req := httptest.NewRequest(http.MethodGet, "/api/order/past-3", nil)
+	req.SetPathValue("orderId", "past-3")
+	w := httptest.NewRecorder()
+	f.h.HandleGetOrder(w, req)
+	single := decodeOrder(t, w)
+	if single.BusinessName != o.BusinessName || single.LocationName != o.LocationName ||
+		single.ItemCount != 3 || !reflect.DeepEqual(single.LocationAddress, o.LocationAddress) {
+		t.Errorf("single GET mismatch: %+v", single)
+	}
+}
+
+func TestListCustomerOrders_DeletedLocation(t *testing.T) {
+	f := newListFixture(t)
+	f.seedOrder(t, "orphan", f.customerID, "completed", 1, nil, 1)
+
+	// Foreign keys would cascade-delete the order, so turn them off on one
+	// connection to simulate a location row that has gone missing.
+	ctx := context.Background()
+	conn, err := f.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM locations WHERE id = ?`, f.locationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys=ON`); err != nil {
+		t.Fatal(err)
+	}
+
+	ids, orders := f.listArray(t, "scope=past")
+	if !reflect.DeepEqual(ids, []string{"orphan"}) {
+		t.Fatalf("got %v, want [orphan]", ids)
+	}
+	if orders[0].LocationName != "" || orders[0].LocationAddress != nil {
+		t.Errorf("deleted location should give empty name / null address, got %q / %v",
+			orders[0].LocationName, orders[0].LocationAddress)
+	}
+	if orders[0].BusinessName != "Brew & Bytes Coffee" {
+		t.Errorf("business name should still be present, got %q", orders[0].BusinessName)
+	}
+}
+
+func TestListCustomerOrders_EmptyAndIsolation(t *testing.T) {
+	f := newListFixture(t)
+	f.seedOrder(t, "theirs", f.otherID, "pending", 1, nil, 1)
+
+	tests := []struct {
+		name, query, want string
+	}{
+		{"legacy", "", `[]`},
+		{"scope", "scope=all", `[]`},
+		{"paged", "limit=5", `{"orders":[],"nextCursor":null}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w := f.list(t, f.customerID, tc.query)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", w.Code, w.Body.String())
+			}
+			if got := string(bytes.TrimSpace(w.Body.Bytes())); got != tc.want {
+				t.Errorf("got %s, want %s", got, tc.want)
+			}
+		})
+	}
+
+	// And the other customer does see their own order.
+	w := f.list(t, f.otherID, "scope=active")
+	var orders []orderWithItemsResponse
+	json.Unmarshal(w.Body.Bytes(), &orders)
+	if len(orders) != 1 || orders[0].ID != "theirs" {
+		t.Errorf("other customer: got %v", orderIDs(orders))
+	}
+}
+
+func TestFormatLocationAddress(t *testing.T) {
+	ns := func(s string) sql.NullString { return sql.NullString{String: s, Valid: s != ""} }
+	tests := []struct {
+		name                                    string
+		addr, street, street2, city, st, postal string
+		want                                    *string
+	}{
+		{"structured", "", "1 A St", "", "Town", "CA", "90000", ptr("1 A St, Town, CA 90000")},
+		{"structured wins over legacy", "old text", "1 A St", "Apt 2", "Town", "", "", ptr("1 A St, Apt 2, Town")},
+		{"legacy only", "  42 Legacy Rd  ", "", "", "", "", "", ptr("42 Legacy Rd")},
+		{"nothing", "", "", "", "", "", "", nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatLocationAddress(ns(tc.addr), ns(tc.street), ns(tc.street2), ns(tc.city), ns(tc.st), ns(tc.postal))
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("got %v, want %v", deref(got), deref(tc.want))
+			}
+		})
+	}
+}
+
+func ptr(s string) *string { return &s }
+
+func deref(s *string) string {
+	if s == nil {
+		return "<nil>"
+	}
+	return *s
 }
