@@ -37,6 +37,12 @@ artemis/
 │   ├── lightbulb.go    # Lightbulb toggle endpoint
 │   └── govee.go        # Govee smart light endpoints
 ├── tax/                 # TaxProvider: manual rates, Stripe Tax, fake (tests)
+├── push/                # APNs push notifications for orders (MO-030)
+│   ├── apns.go         # APNsSender: HTTP/2 + ES256 JWT (cached 50 min)
+│   ├── log_sender.go   # LogSender: dev default when APNs isn't configured
+│   ├── store.go        # push_devices table access
+│   ├── dispatcher.go   # Order event → recipients/copy; async worker
+│   └── format.go       # Money, "12:45 PM" in the location's timezone, "#A1B2"
 ├── middleware/          # HTTP middleware
 │   ├── cors.go         # CORS headers for frontend requests
 │   └── logging.go      # Request logging middleware
@@ -132,6 +138,14 @@ devices
 ├── metadata (JSON blob, optional)
 ├── created_at
 └── updated_at
+
+push_devices (MO-030 — APNs tokens; one row per token, upserted)
+├── token (TEXT PK, lowercase hex)
+├── platform ("ios"), environment ("sandbox" | "production")
+├── role ("customer" | "staff")
+├── customer_id → customers(id) ON DELETE CASCADE (role = customer)
+├── location_id → locations(id) ON DELETE CASCADE (role = staff)
+└── created_at, updated_at, last_seen_at
 ```
 
 **Cascade behavior:**
@@ -202,6 +216,14 @@ All configuration is managed through environment variables. Copy `.env.example` 
 | `DB_PATH` | SQLite database path | `./pantheon.db` |
 | `TAX_PROVIDER` | Checkout tax provider: `manual` or `stripe` | `manual` |
 | `STRIPE_SECRET_KEY` | Stripe secret key; required for `TAX_PROVIDER=stripe` | — |
+| `APNS_KEY_PATH` | Path to the APNs Auth Key (`.p8`). Never commit it | — |
+| `APNS_KEY_ID` | Key ID of that `.p8` key | — |
+| `APNS_TEAM_ID` | Apple Developer Team ID | — |
+| `APNS_BUNDLE_ID` | Apollo's bundle ID (sent as `apns-topic`) | — |
+| `APNS_USE_SANDBOX` | `true` = send every token to the sandbox gateway (local dev) | `false` |
+
+If any of the four `APNS_*` values (key path, key ID, team ID, bundle ID) is unset, or the key file can't be
+loaded, pushes are **log-only**: the server logs each would-be push and sends nothing.
 
 **Note:** After changing `.env`, restart the server for changes to take effect.
 
@@ -333,6 +355,44 @@ curl -s -X POST localhost:8080/api/cart/<CART_ID>/quote -d "{\"locationId\":\"$L
 store is Portland, OR — Oregon has no sales tax, so update the location address
 to a taxing state or expect 0), restart, and request a quote: `taxProvider`
 should be `stripe` and tax should match Stripe's calculation.
+
+### Push Notifications (MO-030)
+
+Contract: `contracts/push-notifications.yaml`.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/push/devices` | Register/update an APNs token (upsert on `token`, 204) |
+| DELETE | `/api/push/devices/{token}` | Unregister a token (204, idempotent) |
+
+How it works:
+- `push.Dispatcher` is registered in `main.go` as an order-event listener (next to SSE).
+  Order creates, `PUT /order/{id}/status`, and the pending-timeout job all go through it.
+- `Dispatch` only puts the event on a buffered channel; one worker goroutine builds the copy,
+  looks up devices, and sends. A slow or failing APNs never delays or fails the order request.
+- Recipients: new orders → staff devices at that location; accepted / ready / declined /
+  cancelled → that customer's devices. No push for `preparing`, `completed`, or the
+  customer's own cancel. Auto-accepted orders send the customer "accepted" and staff a
+  silent "(auto-accepted)" notice.
+- `APNsSender` uses stdlib `net/http` (HTTP/2 over TLS is automatic) and signs the ES256
+  provider JWT by hand — no third-party APNs/JWT library. Each token goes to the gateway
+  it registered with (`sandbox` / `production`).
+- A `410`, `Unregistered`, or `BadDeviceToken` (from the token's own gateway) deletes the
+  registration. Other errors are logged and the push is dropped (no retry queue).
+- **No auth yet** — anyone can register a token for any customer/location (see the contract).
+
+```bash
+# Run the push tests
+go test ./push/ ./handlers/ -run "Push|Device" -v
+
+# Without APNs config: register a device, change an order, watch the log for
+# "🔔 [push log-only] ..." lines
+curl -s -X POST localhost:8080/api/push/devices \
+  -d '{"token":"<64 hex chars>","platform":"ios","environment":"sandbox","role":"customer","customerId":"cu000000-0000-0000-0000-000000000001"}'
+curl -s -X PUT localhost:8080/api/order/<id>/status -d '{"status":"confirmed"}'
+curl -s -X PUT localhost:8080/api/order/<id>/status -d '{"status":"ready"}'   # a real device buzzes with APNs config
+curl -s -X DELETE localhost:8080/api/push/devices/<token>
+```
 
 ### Integration Endpoints
 
