@@ -589,6 +589,8 @@ type Order struct {
 	RequestedPickupTime  *time.Time `json:"requestedPickupTime,omitempty"` // only for order-ahead
 	EstimatedReadyAt     *time.Time `json:"estimatedReadyAt"`              // only for asap (MO-010), computed at creation
 	Status               string     `json:"status"`               // pending, confirmed, preparing, ready, completed, cancelled
+	StatusReason         *string    `json:"statusReason"`         // MO-028: why it was cancelled (reason code); nil unless cancelled
+	StatusNote           *string    `json:"statusNote"`           // MO-028: staff note on cancel (≤200 chars); nil when none
 	SubtotalMinorUnits   int        `json:"subtotalMinorUnits"`
 	TaxMinorUnits        int        `json:"taxMinorUnits"`
 	FeesMinorUnits       int        `json:"feesMinorUnits"` // service fees from the quote (always 0 for now)

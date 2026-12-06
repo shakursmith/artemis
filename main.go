@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net/http"
+	"os"
 
 	"github.com/pantheon/artemis/config"
 	"github.com/pantheon/artemis/db"
@@ -99,6 +101,17 @@ func main() {
 	cartHandler := handlers.NewCartHandler(database)
 	orderHandler := handlers.NewOrderHandler(database)
 	pickupHandler := handlers.NewPickupHandler(database)
+
+	// Pending-order timeout (MO-028/MO-029): every 30s, cancel asap orders
+	// still pending after ORDER_ACCEPT_TIMEOUT_MINUTES (default 10, 0 = off)
+	// with reason no_response + refund, and broadcast order_updated. It uses
+	// orderHandler so it shares the SSE broker and event listeners.
+	if timeout := handlers.OrderAcceptTimeoutFromEnv(os.Getenv); timeout > 0 {
+		go handlers.NewPendingTimeoutWorker(orderHandler, timeout).Run(context.Background())
+		log.Printf("⏰ Pending-order timeout: %v (checked every %v)", timeout, handlers.DefaultPendingSweepInterval)
+	} else {
+		log.Printf("⏰ Pending-order timeout disabled (ORDER_ACCEPT_TIMEOUT_MINUTES=0)")
+	}
 	shopConfigHandler := handlers.NewShopConfigHandler(database)
 	reviewHandler := handlers.NewReviewHandler(database)
 	businessPhotosHandler := handlers.NewBusinessPhotosHandler(database)
