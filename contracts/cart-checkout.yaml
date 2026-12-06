@@ -1386,7 +1386,11 @@ components:
 
     OrderWithItems:
       type: object
-      description: Order with line items nested
+      description: |
+        Order with line items nested. Since MO-024 every OrderWithItems
+        response (list, single GET, create, cancel, status update, kiosk list,
+        SSE) also carries the summary-card fields below, so a client can render
+        an order without fetching the business or location.
       allOf:
         - $ref: '#/components/schemas/Order'
         - type: object
@@ -1395,6 +1399,67 @@ components:
               type: array
               items:
                 $ref: '#/components/schemas/OrderLineItem'
+            businessName:
+              type: string
+              description: |
+                Name of the business. Empty string (not null) if the business
+                row no longer exists.
+              example: "Brew & Bytes Coffee"
+            locationName:
+              type: string
+              description: |
+                Name of the pickup location. Empty string (not null) if the
+                location row no longer exists.
+              example: "Downtown"
+            locationAddress:
+              type: string
+              nullable: true
+              description: |
+                One display line. Built from the structured address
+                (street, street2, city, "state postalCode") when present,
+                otherwise the legacy free-text address; null when neither is
+                set or the location no longer exists.
+              example: "123 Main St, Suite 4, Springfield, IL 62701"
+            itemCount:
+              type: integer
+              minimum: 0
+              description: Sum of line item quantities (2 lattes + 1 muffin = 3).
+              example: 3
+            statusUpdatedAt:
+              type: string
+              format: date-time
+              description: |
+                When the order last changed (status, payment). Same value as
+                updatedAt; exposed under a clearer name for "Ready 5 min ago".
+              example: "2024-11-01T18:52:00Z"
+          required:
+            - businessName
+            - locationName
+            - locationAddress
+            - itemCount
+            - statusUpdatedAt
+
+    CustomerOrdersPage:
+      type: object
+      description: |
+        Paged envelope for GET /customer/{customerId}/orders, returned only
+        when `limit` or `cursor` is sent (MO-024).
+      properties:
+        orders:
+          type: array
+          description: Always an array (possibly empty), never null.
+          items:
+            $ref: '#/components/schemas/OrderWithItems'
+        nextCursor:
+          type: string
+          nullable: true
+          description: |
+            Opaque cursor for the next page of past orders; null when there are
+            no more. Pass it back unchanged as `cursor`.
+          example: "MjAyNi0xMi0wMSAxMjowMzowMCswMDowMHxwYXN0LTM"
+      required:
+        - orders
+        - nextCursor
 
     # ===========================================================================
     # Request Models
@@ -2378,7 +2443,33 @@ paths:
     get:
       summary: List customer orders
       description: |
-        Returns all orders for a customer. Supports filtering by status and business.
+        Returns a customer's orders. Powers the app's Orders screen (MO-024).
+        Only the customer in the path is ever matched.
+
+        **Status groups.** Active (in progress) = pending, confirmed,
+        preparing, ready. Past = completed, cancelled.
+
+        **Response shape — chosen by which params are sent:**
+        - *No `scope`, `limit` or `cursor`* (legacy): bare array, newest
+          first, filtered by `status`/`businessId`. Unchanged from before
+          MO-024 apart from the extra OrderWithItems fields. Existing callers
+          (kiosk, `APIService.listCustomerOrders`) keep working.
+        - *`scope` only*: bare array, nothing cut off. Active orders first,
+          soonest pickup first (requestedPickupTime, else estimatedReadyAt,
+          else createdAt), then past orders newest first.
+        - *`limit` and/or `cursor`*: `CustomerOrdersPage` envelope
+          `{ "orders": [...], "nextCursor": "..." | null }`. Paging applies to
+          **past orders only**: active orders are never cut off by `limit` —
+          they all come on the first page (no `cursor`), ahead of up to
+          `limit` past orders. Pages with a `cursor` contain only past orders.
+
+        **Paging** is keyset on (createdAt, id) descending, so orders placed
+        between page requests never cause duplicates or gaps. (An order that
+        moves from active to past while you page can show up again in a later
+        past page; de-dupe by `id`.)
+
+        An empty result is `[]` (or `{"orders": [], "nextCursor": null}`),
+        never null or 404.
       tags:
         - Customer - Orders
       parameters:
@@ -2389,13 +2480,25 @@ paths:
             type: string
             format: uuid
           description: Customer ID
+        - name: scope
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [active, past, all]
+            default: all
+          description: |
+            Which status group to return. Ignored when `status` is also sent
+            (status wins). Any other value → 400.
         - name: status
           in: query
           required: false
           schema:
             type: string
             enum: [pending, confirmed, preparing, ready, completed, cancelled]
-          description: Filter by order status
+          description: |
+            Filter to exactly one status. Overrides `scope` if both are sent.
+            An unknown value matches nothing (empty list), not a 400.
         - name: businessId
           in: query
           required: false
@@ -2403,15 +2506,99 @@ paths:
             type: string
             format: uuid
           description: Filter by business
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          description: |
+            Max past orders per page. Values above 100 are clamped to 100;
+            0, negatives or non-integers → 400. Sending it switches the
+            response to the CustomerOrdersPage envelope.
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+          description: |
+            Opaque `nextCursor` from the previous page (base64url of
+            "createdAt|id"; don't build it yourself). Malformed → 400. Sending
+            it switches the response to the envelope.
       responses:
         '200':
-          description: List of orders
+          description: |
+            A bare array of OrderWithItems when neither `limit` nor `cursor` is
+            sent; otherwise a CustomerOrdersPage.
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/OrderWithItems'
+                oneOf:
+                  - type: array
+                    items:
+                      $ref: '#/components/schemas/OrderWithItems'
+                  - $ref: '#/components/schemas/CustomerOrdersPage'
+              examples:
+                activeScope:
+                  summary: "?scope=active (bare array; lineItems trimmed)"
+                  value:
+                    - id: "e1f2a3b4-c5d6-7890-ef12-345678901234"
+                      customerId: "c1d2e3f4-a5b6-7890-cdef-123456789012"
+                      businessId: "b1c2d3e4-f5a6-7890-bcde-f12345678901"
+                      locationId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                      orderType: "asap"
+                      estimatedReadyAt: "2024-11-01T18:50:00Z"
+                      status: "preparing"
+                      subtotalMinorUnits: 1150
+                      taxMinorUnits: 104
+                      taxBreakdown: []
+                      taxProvider: "manual"
+                      feesMinorUnits: 0
+                      tipMinorUnits: 200
+                      totalMinorUnits: 1454
+                      currencyCode: "USD"
+                      paymentProvider: "stripe"
+                      paymentIntentId: "pi_123"
+                      paymentStatus: "captured"
+                      createdAt: "2024-11-01T18:40:00Z"
+                      updatedAt: "2024-11-01T18:42:30Z"
+                      statusUpdatedAt: "2024-11-01T18:42:30Z"
+                      businessName: "Brew & Bytes Coffee"
+                      locationName: "Downtown"
+                      locationAddress: "123 Main St, Suite 4, Springfield, IL 62701"
+                      itemCount: 3
+                      lineItems: []
+                pastPaged:
+                  summary: "?scope=past&limit=2 (envelope; orders trimmed to key fields)"
+                  value:
+                    orders:
+                      - id: "f2a3b4c5-d6e7-8901-f123-456789012345"
+                        status: "completed"
+                        businessName: "Brew & Bytes Coffee"
+                        locationName: "Downtown"
+                        locationAddress: "123 Main St, Suite 4, Springfield, IL 62701"
+                        itemCount: 1
+                        totalMinorUnits: 545
+                        createdAt: "2024-10-30T08:15:00Z"
+                        statusUpdatedAt: "2024-10-30T08:31:00Z"
+                      - id: "a3b4c5d6-e7f8-9012-a345-678901234567"
+                        status: "cancelled"
+                        businessName: "Brew & Bytes Coffee"
+                        locationName: ""
+                        locationAddress: null
+                        itemCount: 2
+                        totalMinorUnits: 1090
+                        createdAt: "2024-10-28T12:02:00Z"
+                        statusUpdatedAt: "2024-10-28T12:05:00Z"
+                    nextCursor: "MjAyNC0xMC0yOCAxMjowMjowMCswMDowMHxhM2I0YzVkNg"
+        '400':
+          description: Invalid scope, limit or cursor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           description: Server error
           content:

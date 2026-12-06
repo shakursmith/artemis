@@ -3,11 +3,15 @@ package handlers
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -117,7 +121,18 @@ type orderWithItemsResponse struct {
 	PaymentStatus       string                  `json:"paymentStatus"`
 	CreatedAt           string                  `json:"createdAt"`
 	UpdatedAt           string                  `json:"updatedAt"`
-	LineItems           []orderLineItemResp     `json:"lineItems"`
+	// StatusUpdatedAt is when the order last changed (MO-024). It's the same
+	// value as updatedAt; the Orders screen uses it for "Ready 5 min ago".
+	StatusUpdatedAt string `json:"statusUpdatedAt"`
+	// Shop / location names come from a LEFT JOIN on businesses + locations
+	// (MO-024) so a client can render a summary card without extra fetches.
+	// A deleted business/location gives "" names and a null address.
+	BusinessName    string  `json:"businessName"`
+	LocationName    string  `json:"locationName"`
+	LocationAddress *string `json:"locationAddress"` // one formatted line, nullable
+	// ItemCount is the sum of line quantities (2 lattes + 1 muffin = 3).
+	ItemCount int                 `json:"itemCount"`
+	LineItems []orderLineItemResp `json:"lineItems"`
 }
 
 // orderLineItemResp is the API response shape for an order line item.
@@ -462,6 +477,9 @@ func (h *OrderHandler) HandleCreateOrder(w http.ResponseWriter, r *http.Request)
 		order.ID, quote.ID, order.SubtotalMinorUnits, order.TaxMinorUnits, order.FeesMinorUnits, tip, total, quote.TaxProvider)
 
 	resp := h.buildOrderWithItemsResponse(order, orderLineItems)
+	// The new order's names aren't on the in-memory order; look them up so
+	// the confirmation screen matches what the Orders list shows later.
+	h.attachPlace(&resp)
 	h.broadcastOrderEvent(order.LocationID, "new_order", resp)
 	writeJSON(w, http.StatusCreated, resp)
 }
@@ -737,7 +755,7 @@ func (h *OrderHandler) HandleGetOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	order, lineItems, err := h.getOrderByID(orderID)
+	order, lineItems, place, err := h.getOrderByID(orderID)
 	if err != nil {
 		if isNotFound(err) {
 			writeError(w, http.StatusNotFound, "Order not found")
@@ -749,11 +767,53 @@ func (h *OrderHandler) HandleGetOrder(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := h.buildOrderWithItemsResponse(order, lineItems)
+	resp.setPlace(place)
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// HandleListCustomerOrders lists all orders for a customer.
+// =============================================================================
+// Customer orders list (MO-024)
+// =============================================================================
+
+// Status groups for the Orders screen. "Active" orders are still in progress
+// (the customer is waiting on them); "past" orders are finished.
+var (
+	activeOrderStatuses = []string{"pending", "confirmed", "preparing", "ready"}
+	pastOrderStatuses   = []string{"completed", "cancelled"}
+)
+
+const (
+	defaultOrdersLimit = 20  // page size when limit is omitted but cursor is sent
+	maxOrdersLimit     = 100 // larger limits are clamped to this
+)
+
+// customerOrdersPage is the paged envelope, returned only when the caller
+// sends `limit` or `cursor`. Callers that send neither keep getting a bare
+// array (the kiosk and older app builds depend on that).
+type customerOrdersPage struct {
+	Orders     []orderWithItemsResponse `json:"orders"`
+	NextCursor *string                  `json:"nextCursor"`
+}
+
+// HandleListCustomerOrders lists a customer's orders.
 // GET /api/customer/{customerId}/orders
+//
+// Query params:
+//   - status, businessId: filters (unchanged). If both status and scope are
+//     sent, status wins.
+//   - scope=active|past|all (default all): active = pending/confirmed/
+//     preparing/ready, past = completed/cancelled.
+//   - limit (default 20, max 100) and cursor: keyset paging of past orders.
+//
+// Response shape / ordering:
+//   - No scope/limit/cursor: exactly the old behaviour — a bare array,
+//     newest first.
+//   - scope only: a bare array with active orders first (soonest pickup
+//     first), then past orders (newest first). Nothing is cut off.
+//   - limit and/or cursor: {"orders": [...], "nextCursor": "..."|null}.
+//     Active orders are never cut off by limit: they all come on the first
+//     page (no cursor), followed by up to `limit` past orders. Later pages
+//     (with cursor) only contain past orders.
 func (h *OrderHandler) HandleListCustomerOrders(w http.ResponseWriter, r *http.Request) {
 	customerID := r.PathValue("customerId")
 
@@ -762,62 +822,145 @@ func (h *OrderHandler) HandleListCustomerOrders(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	// Parse query parameters
-	status := r.URL.Query().Get("status")
-	businessID := r.URL.Query().Get("businessId")
+	q := r.URL.Query()
+	status := q.Get("status")
+	businessID := q.Get("businessId")
+	_, hasScope := q["scope"]
+	_, hasLimit := q["limit"]
+	_, hasCursor := q["cursor"]
 
-	// Build query
-	query := `
-		SELECT ` + orderColumns + `
-		FROM orders
-		WHERE customer_id = ?
-	`
+	// Base filter shared by every mode. customer_id is always bound, so one
+	// customer can never see another's orders.
+	where := ` WHERE o.customer_id = ?`
 	args := []interface{}{customerID}
-
-	if status != "" {
-		query += " AND status = ?"
-		args = append(args, status)
-	}
-
 	if businessID != "" {
-		query += " AND business_id = ?"
+		where += ` AND o.business_id = ?`
 		args = append(args, businessID)
 	}
 
-	query += " ORDER BY created_at DESC"
-
-	rows, err := h.DB.Query(query, args...)
-	if err != nil {
-		log.Printf("❌ Failed to query orders: %v", err)
-		writeError(w, http.StatusInternalServerError, "Failed to get orders")
+	// --- Legacy mode: no new params → identical to the pre-MO-024 endpoint
+	// (bare array, status filter, newest first). Only the new fields are added.
+	if !hasScope && !hasLimit && !hasCursor {
+		legacyWhere, legacyArgs := where, args
+		if status != "" {
+			legacyWhere += ` AND o.status = ?`
+			legacyArgs = append(legacyArgs, status)
+		}
+		orders, err := h.loadOrders(orderSelectWithPlace+legacyWhere+` ORDER BY o.created_at DESC, o.id DESC`, legacyArgs...)
+		if err != nil {
+			log.Printf("❌ Failed to list customer orders: %v", err)
+			writeError(w, http.StatusInternalServerError, "Failed to get orders")
+			return
+		}
+		writeJSON(w, http.StatusOK, responsesOf(orders))
 		return
 	}
-	defer rows.Close()
 
-	orders := []orderWithItemsResponse{}
-	for rows.Next() {
-		order, err := h.scanOrder(rows)
+	// --- Validate the new params.
+	scope := q.Get("scope")
+	if scope == "" {
+		scope = "all"
+	}
+	var statuses []string
+	switch scope {
+	case "active":
+		statuses = activeOrderStatuses
+	case "past":
+		statuses = pastOrderStatuses
+	case "all":
+		statuses = append(append([]string{}, activeOrderStatuses...), pastOrderStatuses...)
+	default:
+		writeError(w, http.StatusBadRequest, "scope must be one of active, past, all")
+		return
+	}
+	// status wins over scope: filter to exactly that one status. An unknown
+	// status matches nothing (same as the legacy endpoint), not a 400.
+	if status != "" {
+		statuses = []string{status}
+	}
+
+	paged := hasLimit || hasCursor
+	limit := defaultOrdersLimit
+	if hasLimit {
+		n, err := strconv.Atoi(q.Get("limit"))
+		if err != nil || n < 1 {
+			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		limit = min(n, maxOrdersLimit)
+	}
+
+	var after *ordersCursor
+	if c := q.Get("cursor"); c != "" {
+		decoded, err := decodeOrdersCursor(c)
 		if err != nil {
-			log.Printf("❌ Failed to scan order: %v", err)
+			writeError(w, http.StatusBadRequest, "invalid cursor")
+			return
+		}
+		after = decoded
+	}
+
+	// Split the wanted statuses into the active part (never paged) and the
+	// past part (keyset paged).
+	activeWanted := intersectStatuses(statuses, activeOrderStatuses)
+	pastWanted := intersectStatuses(statuses, pastOrderStatuses)
+
+	result := []orderWithItemsResponse{}
+
+	// --- Active orders: all of them, but only on the first page (a cursor
+	// means the client already has them). Sorted soonest pickup first.
+	if len(activeWanted) > 0 && after == nil {
+		inSQL, inArgs := inClause(activeWanted)
+		active, err := h.loadOrders(orderSelectWithPlace+where+` AND o.status IN `+inSQL,
+			append(append([]interface{}{}, args...), inArgs...)...)
+		if err != nil {
+			log.Printf("❌ Failed to list active customer orders: %v", err)
 			writeError(w, http.StatusInternalServerError, "Failed to get orders")
 			return
 		}
+		sortBySoonestPickup(active)
+		result = append(result, responsesOf(active)...)
+	}
 
-		lineItems, err := h.getOrderLineItems(order.ID)
+	// --- Past orders: newest first, keyset paged on (created_at, id).
+	var nextCursor *string
+	if len(pastWanted) > 0 {
+		inSQL, inArgs := inClause(pastWanted)
+		pastQuery := orderSelectWithPlace + where + ` AND o.status IN ` + inSQL
+		pastArgs := append(append([]interface{}{}, args...), inArgs...)
+		if after != nil {
+			// Strictly "older than" the last row of the previous page. Rows
+			// created after page 1 sort before the cursor, so they never
+			// shift later pages (no duplicates, no gaps).
+			pastQuery += ` AND (o.created_at < ? OR (o.created_at = ? AND o.id < ?))`
+			pastArgs = append(pastArgs, after.createdAt, after.createdAt, after.id)
+		}
+		pastQuery += ` ORDER BY o.created_at DESC, o.id DESC`
+		if paged {
+			// Fetch one extra row to learn whether another page exists.
+			pastQuery += ` LIMIT ?`
+			pastArgs = append(pastArgs, limit+1)
+		}
+		past, err := h.loadOrders(pastQuery, pastArgs...)
 		if err != nil {
-			log.Printf("❌ Failed to get order line items: %v", err)
+			log.Printf("❌ Failed to list past customer orders: %v", err)
 			writeError(w, http.StatusInternalServerError, "Failed to get orders")
 			return
 		}
-
-		orders = append(orders, h.buildOrderWithItemsResponse(order, lineItems))
+		if paged && len(past) > limit {
+			past = past[:limit]
+			last := past[len(past)-1]
+			c := encodeOrdersCursor(ordersCursor{createdAt: last.createdAtRaw, id: last.order.ID})
+			nextCursor = &c
+		}
+		result = append(result, responsesOf(past)...)
 	}
 
-	if orders == nil {
-		orders = []orderWithItemsResponse{}
+	if !paged {
+		writeJSON(w, http.StatusOK, result)
+		return
 	}
-
-	writeJSON(w, http.StatusOK, orders)
+	writeJSON(w, http.StatusOK, customerOrdersPage{Orders: result, NextCursor: nextCursor})
 }
 
 // HandleListLocationOrders lists all orders for a location (kiosk view).
@@ -830,56 +973,269 @@ func (h *OrderHandler) HandleListLocationOrders(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	// Parse query parameters
-	status := r.URL.Query().Get("status")
-
-	// Build query
-	query := `
-		SELECT ` + orderColumns + `
-		FROM orders
-		WHERE location_id = ?
-	`
+	where := ` WHERE o.location_id = ?`
 	args := []interface{}{locationID}
-
-	if status != "" {
-		query += " AND status = ?"
+	if status := r.URL.Query().Get("status"); status != "" {
+		where += ` AND o.status = ?`
 		args = append(args, status)
 	}
 
-	query += " ORDER BY created_at DESC"
-
-	rows, err := h.DB.Query(query, args...)
+	orders, err := h.loadOrders(orderSelectWithPlace+where+` ORDER BY o.created_at DESC, o.id DESC`, args...)
 	if err != nil {
-		log.Printf("❌ Failed to query orders: %v", err)
+		log.Printf("❌ Failed to list location orders: %v", err)
 		writeError(w, http.StatusInternalServerError, "Failed to get orders")
 		return
 	}
-	defer rows.Close()
+	writeJSON(w, http.StatusOK, responsesOf(orders))
+}
 
-	orders := []orderWithItemsResponse{}
+// orderPlace is the shop/location info shown on an order card.
+type orderPlace struct {
+	BusinessName    string
+	LocationName    string
+	LocationAddress *string
+}
+
+// setPlace copies the shop/location names onto a response.
+func (resp *orderWithItemsResponse) setPlace(p orderPlace) {
+	resp.BusinessName = p.BusinessName
+	resp.LocationName = p.LocationName
+	resp.LocationAddress = p.LocationAddress
+}
+
+// attachPlace looks up and sets the names for a response that was built
+// from an in-memory order (order creation). Failures only log: the order
+// already exists, so a missing name must not turn into a 500.
+func (h *OrderHandler) attachPlace(resp *orderWithItemsResponse) {
+	var p orderPlace
+	var addr, street, street2, city, state, postal sql.NullString
+	err := h.DB.QueryRow(`
+		SELECT COALESCE(b.name, ''), COALESCE(l.name, ''),
+			l.address, l.street, l.street2, l.city, l.state, l.postal_code
+		FROM (SELECT 1) AS one
+		LEFT JOIN businesses b ON b.id = ?
+		LEFT JOIN locations l ON l.id = ?
+	`, resp.BusinessID, resp.LocationID).Scan(&p.BusinessName, &p.LocationName,
+		&addr, &street, &street2, &city, &state, &postal)
+	if err != nil {
+		log.Printf("⚠️ Order %s: failed to look up business/location names: %v", resp.ID, err)
+		return
+	}
+	p.LocationAddress = formatLocationAddress(addr, street, street2, city, state, postal)
+	resp.setPlace(p)
+}
+
+// formatLocationAddress renders one display line. Structured fields
+// (street/city/…, added for the store-info contract) win; otherwise the
+// legacy free-text address column; otherwise nil.
+// e.g. "123 Main St, Suite 4, Springfield, IL 62701".
+func formatLocationAddress(addr, street, street2, city, state, postal sql.NullString) *string {
+	trim := func(ns sql.NullString) string {
+		if !ns.Valid {
+			return ""
+		}
+		return strings.TrimSpace(ns.String)
+	}
+	if trim(street) != "" || trim(city) != "" {
+		var parts []string
+		for _, s := range []string{trim(street), trim(street2), trim(city)} {
+			if s != "" {
+				parts = append(parts, s)
+			}
+		}
+		if region := strings.TrimSpace(trim(state) + " " + trim(postal)); region != "" {
+			parts = append(parts, region)
+		}
+		line := strings.Join(parts, ", ")
+		return &line
+	}
+	if a := trim(addr); a != "" {
+		return &a
+	}
+	return nil
+}
+
+// orderSelectWithPlace selects an order plus its shop/location names in one
+// query. LEFT JOINs mean an order whose business or location was deleted
+// still comes back (with "" names), never an error. The last column is
+// created_at as raw stored text, used to build an exact keyset cursor.
+// Callers append WHERE / ORDER BY clauses using the `o` alias.
+var orderSelectWithPlace = `
+	SELECT ` + qualifyColumns(orderColumns, "o") + `,
+		COALESCE(b.name, ''), COALESCE(l.name, ''),
+		l.address, l.street, l.street2, l.city, l.state, l.postal_code,
+		CAST(o.created_at AS TEXT)
+	FROM orders o
+	LEFT JOIN businesses b ON b.id = o.business_id
+	LEFT JOIN locations l ON l.id = o.location_id`
+
+// qualifyColumns prefixes each column in a comma-separated list with an
+// alias ("id, status" → "o.id, o.status"), so orderColumns can be reused in
+// JOINs where names like id/created_at would otherwise be ambiguous.
+func qualifyColumns(cols, alias string) string {
+	parts := strings.Split(cols, ",")
+	for i, c := range parts {
+		parts[i] = alias + "." + strings.TrimSpace(c)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// listedOrder is one row of orderSelectWithPlace.
+type listedOrder struct {
+	order        *db.Order
+	place        orderPlace
+	createdAtRaw string                 // created_at exactly as stored, for cursors
+	response     orderWithItemsResponse // filled in by loadOrders
+}
+
+// scanListedOrder scans one orderSelectWithPlace row. It reuses scanOrder for
+// the order columns by wrapping the row so the extra columns land in place.
+func scanListedOrder(row interface {
+	Scan(dest ...interface{}) error
+}) (*listedOrder, error) {
+	lo := &listedOrder{}
+	var addr, street, street2, city, state, postal sql.NullString
+	extra := []interface{}{&lo.place.BusinessName, &lo.place.LocationName,
+		&addr, &street, &street2, &city, &state, &postal, &lo.createdAtRaw}
+	order, err := (&OrderHandler{}).scanOrder(extraScanner{row: row, extra: extra})
+	if err != nil {
+		return nil, err
+	}
+	lo.order = order
+	lo.place.LocationAddress = formatLocationAddress(addr, street, street2, city, state, postal)
+	return lo, nil
+}
+
+// extraScanner appends extra destinations to whatever scanOrder scans, so a
+// wider SELECT (order columns + more) can still go through scanOrder.
+type extraScanner struct {
+	row interface {
+		Scan(dest ...interface{}) error
+	}
+	extra []interface{}
+}
+
+func (e extraScanner) Scan(dest ...interface{}) error {
+	return e.row.Scan(append(dest, e.extra...)...)
+}
+
+// loadOrders runs an orderSelectWithPlace query and builds full responses
+// (names from the JOIN, then line items per order). Rows are fully read
+// before line items are fetched so we never hold two result sets open.
+func (h *OrderHandler) loadOrders(query string, args ...interface{}) ([]*listedOrder, error) {
+	rows, err := h.DB.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query orders: %w", err)
+	}
+	var out []*listedOrder
 	for rows.Next() {
-		order, err := h.scanOrder(rows)
+		lo, err := scanListedOrder(rows)
 		if err != nil {
-			log.Printf("❌ Failed to scan order: %v", err)
-			writeError(w, http.StatusInternalServerError, "Failed to get orders")
-			return
+			rows.Close()
+			return nil, fmt.Errorf("scan order: %w", err)
 		}
+		out = append(out, lo)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
 
-		lineItems, err := h.getOrderLineItems(order.ID)
+	for _, lo := range out {
+		lineItems, err := h.getOrderLineItems(lo.order.ID)
 		if err != nil {
-			log.Printf("❌ Failed to get order line items: %v", err)
-			writeError(w, http.StatusInternalServerError, "Failed to get orders")
-			return
+			return nil, fmt.Errorf("line items for %s: %w", lo.order.ID, err)
 		}
-
-		orders = append(orders, h.buildOrderWithItemsResponse(order, lineItems))
+		lo.response = h.buildOrderWithItemsResponse(lo.order, lineItems)
+		lo.response.setPlace(lo.place)
 	}
+	return out, nil
+}
 
-	if orders == nil {
-		orders = []orderWithItemsResponse{}
+// responsesOf extracts the API responses; always a non-nil slice so an
+// empty result encodes as [] (never null).
+func responsesOf(orders []*listedOrder) []orderWithItemsResponse {
+	out := make([]orderWithItemsResponse, 0, len(orders))
+	for _, lo := range orders {
+		out = append(out, lo.response)
 	}
+	return out
+}
 
-	writeJSON(w, http.StatusOK, orders)
+// pickupTime is when the customer expects to collect the order:
+// requested time for order-ahead, estimated ready time for asap, falling
+// back to created_at for older orders that have neither.
+func pickupTime(o *db.Order) time.Time {
+	switch {
+	case o.RequestedPickupTime != nil:
+		return *o.RequestedPickupTime
+	case o.EstimatedReadyAt != nil:
+		return *o.EstimatedReadyAt
+	default:
+		return o.CreatedAt
+	}
+}
+
+// sortBySoonestPickup orders active orders soonest pickup first (ties by id
+// so the order is deterministic). Done in Go rather than SQL because the
+// active set is small and mixing nullable time columns in SQL is brittle.
+func sortBySoonestPickup(orders []*listedOrder) {
+	sort.SliceStable(orders, func(i, j int) bool {
+		ti, tj := pickupTime(orders[i].order), pickupTime(orders[j].order)
+		if !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return orders[i].order.ID < orders[j].order.ID
+	})
+}
+
+// intersectStatuses keeps the statuses in `want` that are also in `group`.
+func intersectStatuses(want, group []string) []string {
+	var out []string
+	for _, s := range want {
+		if slices.Contains(group, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// inClause builds "(?, ?, ?)" and its args for a SQL IN filter.
+func inClause(values []string) (string, []interface{}) {
+	marks := make([]string, len(values))
+	args := make([]interface{}, len(values))
+	for i, v := range values {
+		marks[i] = "?"
+		args[i] = v
+	}
+	return "(" + strings.Join(marks, ", ") + ")", args
+}
+
+// ordersCursor marks the last past order a client has seen. Clients treat
+// the encoded form as opaque.
+type ordersCursor struct {
+	createdAt string // raw stored created_at text (exact match for keyset compare)
+	id        string
+}
+
+// encodeOrdersCursor = base64url("created_at|id").
+func encodeOrdersCursor(c ordersCursor) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(c.createdAt + "|" + c.id))
+}
+
+// decodeOrdersCursor reverses encodeOrdersCursor. The id is after the last
+// "|" (ids are UUIDs, created_at never contains "|").
+func decodeOrdersCursor(s string) (*ordersCursor, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return nil, err
+	}
+	i := strings.LastIndex(string(raw), "|")
+	if i <= 0 || i == len(raw)-1 {
+		return nil, errors.New("malformed cursor")
+	}
+	return &ordersCursor{createdAt: string(raw[:i]), id: string(raw[i+1:])}, nil
 }
 
 // HandleCancelOrder cancels an order (customer action).
@@ -893,7 +1249,7 @@ func (h *OrderHandler) HandleCancelOrder(w http.ResponseWriter, r *http.Request)
 	}
 
 	// Get order
-	order, lineItems, err := h.getOrderByID(orderID)
+	order, lineItems, place, err := h.getOrderByID(orderID)
 	if err != nil {
 		if isNotFound(err) {
 			writeError(w, http.StatusNotFound, "Order not found")
@@ -942,6 +1298,7 @@ func (h *OrderHandler) HandleCancelOrder(w http.ResponseWriter, r *http.Request)
 	}
 
 	resp := h.buildOrderWithItemsResponse(order, lineItems)
+	resp.setPlace(place)
 
 	// Broadcast order_updated event to SSE clients
 	h.broadcastOrderEvent(order.LocationID, "order_updated", resp)
@@ -982,7 +1339,7 @@ func (h *OrderHandler) HandleUpdateOrderStatus(w http.ResponseWriter, r *http.Re
 	}
 
 	// Get order
-	order, lineItems, err := h.getOrderByID(orderID)
+	order, lineItems, place, err := h.getOrderByID(orderID)
 	if err != nil {
 		if isNotFound(err) {
 			writeError(w, http.StatusNotFound, "Order not found")
@@ -1031,6 +1388,7 @@ func (h *OrderHandler) HandleUpdateOrderStatus(w http.ResponseWriter, r *http.Re
 	}
 
 	resp := h.buildOrderWithItemsResponse(order, lineItems)
+	resp.setPlace(place)
 
 	// Broadcast order_updated event to SSE clients
 	h.broadcastOrderEvent(order.LocationID, "order_updated", resp)
@@ -1173,28 +1531,24 @@ func (h *OrderHandler) validatePickup(w http.ResponseWriter, cartID, locationID,
 
 // Helper methods
 
-// getOrderByID fetches an order and its line items by order ID.
-func (h *OrderHandler) getOrderByID(orderID string) (*db.Order, []orderLineItemResp, error) {
-	query := `
-		SELECT ` + orderColumns + `
-		FROM orders
-		WHERE id = ?
-	`
-	row := h.DB.QueryRow(query, orderID)
-	order, err := h.scanOrder(row)
+// getOrderByID fetches an order, its line items, and its shop/location names
+// (one JOINed query for the order + names, then the line items).
+func (h *OrderHandler) getOrderByID(orderID string) (*db.Order, []orderLineItemResp, orderPlace, error) {
+	row := h.DB.QueryRow(orderSelectWithPlace+` WHERE o.id = ?`, orderID)
+	lo, err := scanListedOrder(row)
 	if err == sql.ErrNoRows {
-		return nil, nil, &notFoundError{message: "order not found"}
+		return nil, nil, orderPlace{}, &notFoundError{message: "order not found"}
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, orderPlace{}, err
 	}
 
-	lineItems, err := h.getOrderLineItems(order.ID)
+	lineItems, err := h.getOrderLineItems(lo.order.ID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, orderPlace{}, err
 	}
 
-	return order, lineItems, nil
+	return lo.order, lineItems, lo.place, nil
 }
 
 // orderColumns is the SELECT list scanOrder expects, in order.
@@ -1337,6 +1691,13 @@ func (h *OrderHandler) buildOrderWithItemsResponse(order *db.Order, lineItems []
 		}
 	}
 
+	// itemCount = total quantity across lines, computed from the line items
+	// we already loaded (no extra query).
+	itemCount := 0
+	for _, li := range lineItems {
+		itemCount += li.Quantity
+	}
+
 	return orderWithItemsResponse{
 		ID:                  order.ID,
 		CustomerID:          order.CustomerID,
@@ -1359,6 +1720,8 @@ func (h *OrderHandler) buildOrderWithItemsResponse(order *db.Order, lineItems []
 		PaymentStatus:       order.PaymentStatus,
 		CreatedAt:           order.CreatedAt.Format("2006-01-02T15:04:05Z"),
 		UpdatedAt:           order.UpdatedAt.Format("2006-01-02T15:04:05Z"),
+		StatusUpdatedAt:     order.UpdatedAt.Format("2006-01-02T15:04:05Z"),
+		ItemCount:           itemCount,
 		LineItems:           lineItems,
 	}
 }
