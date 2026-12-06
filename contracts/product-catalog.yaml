@@ -18,6 +18,18 @@ info:
     route paths. Product catalog uses "menu" (ProductMenu), "category", "item".
     Shop menu uses "menu_option", "menu_option_template", "menu", etc.
 
+    ## Item Prep Time
+
+    Every item has `prepTimeMinutes` (integer, 1-240, default 15). It feeds the
+    pickup estimate defined in `contracts/pickup.yaml`.
+
+    - Returned on every item response, including `GET /product-menu/{menuId}/full`.
+    - Optional on create, update, and bulk import, so existing clients keep
+      working. Create/import default it to 15; update keeps the current value.
+    - A value outside 1-240 is rejected with `400` on create/update, e.g.
+      `{"error": "prepTimeMinutes must be between 1 and 240"}`, and reported
+      as a row error on bulk import.
+
 servers:
   - url: /api
     description: Default API base path (configurable via API_BASE_PATH env var)
@@ -204,6 +216,16 @@ components:
           type: boolean
           description: Quick toggle for sold-out status (kiosk can flip this)
           example: false
+        prepTimeMinutes:
+          type: integer
+          minimum: 1
+          maximum: 240
+          default: 15
+          description: |
+            How long this item takes to make, in minutes. Drives the pickup
+            estimate (see contracts/pickup.yaml). Always returned; items that
+            never set it return 15.
+          example: 15
         displayOrder:
           type: integer
           description: Display order within the category (0-indexed)
@@ -226,6 +248,7 @@ components:
         - currencyCode
         - isAvailable
         - isSoldOut
+        - prepTimeMinutes
         - displayOrder
         - createdAt
         - updatedAt
@@ -519,6 +542,13 @@ components:
         isSoldOut:
           type: boolean
           example: false
+        prepTimeMinutes:
+          type: integer
+          minimum: 1
+          maximum: 240
+          default: 15
+          description: Prep time in minutes (1-240). Optional; defaults to 15 when omitted.
+          example: 20
         displayOrder:
           type: integer
           example: 3
@@ -562,6 +592,15 @@ components:
         isSoldOut:
           type: boolean
           example: false
+        prepTimeMinutes:
+          type: integer
+          minimum: 1
+          maximum: 240
+          description: |
+            Prep time in minutes (1-240). Optional. When omitted, the item's
+            current value is kept (NOT reset to 15), so older clients that
+            don't know this field can't wipe it.
+          example: 20
         displayOrder:
           type: integer
           example: 3
@@ -793,6 +832,16 @@ components:
           items:
             type: string
           example: ["vegetarian"]
+        itemPrepTimeMinutes:
+          type: integer
+          minimum: 1
+          maximum: 240
+          default: 15
+          description: |
+            Item prep time in minutes (1-240). Optional; defaults to 15.
+            Out-of-range values are reported as a row error
+            (field `itemPrepTimeMinutes`).
+          example: 15
         itemDisplayOrder:
           type: integer
           example: 0
