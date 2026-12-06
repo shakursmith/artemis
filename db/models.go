@@ -582,7 +582,12 @@ type Order struct {
 	Status               string     `json:"status"`               // pending, confirmed, preparing, ready, completed, cancelled
 	SubtotalMinorUnits   int        `json:"subtotalMinorUnits"`
 	TaxMinorUnits        int        `json:"taxMinorUnits"`
-	TotalMinorUnits      int        `json:"totalMinorUnits"`
+	FeesMinorUnits       int        `json:"feesMinorUnits"` // service fees from the quote (always 0 for now)
+	TipMinorUnits        int        `json:"tipMinorUnits"`  // customer tip, not taxed
+	TotalMinorUnits      int        `json:"totalMinorUnits"` // subtotal + tax + fees + tip
+	TaxBreakdown         string     `json:"taxBreakdown"`   // JSON array of TaxBreakdownEntry copied from the quote ("[]" for old orders)
+	TaxProvider          *string    `json:"taxProvider"`    // "manual" / "stripe"; nil for orders placed before MO-019
+	QuoteID              *string    `json:"quoteId"`        // checkout quote the order was charged from; nil for old orders
 	CurrencyCode         string     `json:"currencyCode"`
 	PaymentProvider      string     `json:"paymentProvider"`      // stripe, square, stub
 	PaymentIntentID      string     `json:"paymentIntentId"`
