@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/joho/godotenv"
 )
@@ -64,6 +65,18 @@ type Config struct {
 	// on startup if not already present. Useful for testing shop mode end-to-end.
 	// Default: false
 	SeedShopData          bool
+
+	// Tax Provider (MO-018)
+	// Which TaxProvider prices checkout quotes: "manual" (default) uses each
+	// location's own rates from PUT /api/location/{id}/tax-settings; "stripe"
+	// calls the Stripe Tax Calculations API and needs StripeSecretKey.
+	// If TAX_PROVIDER=stripe but STRIPE_SECRET_KEY is empty we fall back to
+	// manual (see EffectiveTaxProvider) and log a warning.
+	TaxProvider           string
+
+	// Stripe secret key (sk_test_… / sk_live_…). Only used by the Stripe tax
+	// provider today. Never commit a real key.
+	StripeSecretKey       string
 }
 
 // Load reads configuration from environment variables
@@ -86,6 +99,8 @@ func Load() (*Config, error) {
 		DBPath:                getEnv("DB_PATH", "./pantheon.db"),
 		SeedDevData:           getEnvAsBool("SEED_DEV_DATA", false),
 		SeedShopData:          getEnvAsBool("SEED_SHOP_DATA", false),
+		TaxProvider:           strings.ToLower(strings.TrimSpace(getEnv("TAX_PROVIDER", "manual"))),
+		StripeSecretKey:       strings.TrimSpace(getEnv("STRIPE_SECRET_KEY", "")),
 	}
 
 	return cfg, nil
@@ -106,6 +121,16 @@ func getEnvAsBool(key string, defaultValue bool) bool {
 		return val
 	}
 	return defaultValue
+}
+
+// EffectiveTaxProvider returns the tax provider that will actually run:
+// "stripe" only when TAX_PROVIDER=stripe AND a Stripe secret key is set,
+// otherwise "manual". Unknown TAX_PROVIDER values also fall back to manual.
+func (c *Config) EffectiveTaxProvider() string {
+	if c.TaxProvider == "stripe" && c.StripeSecretKey != "" {
+		return "stripe"
+	}
+	return "manual"
 }
 
 // GetAddress returns the full address string for the server
