@@ -107,14 +107,14 @@ const (
 // line items (OrderWithItems in the contract). The kiosk live-order list and
 // SSE events use the same shape, so they show the tip too.
 type orderWithItemsResponse struct {
-	ID                  string                  `json:"id"`
-	CustomerID          string                  `json:"customerId"`
-	BusinessID          string                  `json:"businessId"`
-	LocationID          string                  `json:"locationId"`
-	OrderType           string                  `json:"orderType"`
-	RequestedPickupTime *string                 `json:"requestedPickupTime,omitempty"`
-	EstimatedReadyAt    *string                 `json:"estimatedReadyAt"` // asap only, null otherwise (MO-010)
-	Status              string                  `json:"status"`
+	ID                  string  `json:"id"`
+	CustomerID          string  `json:"customerId"`
+	BusinessID          string  `json:"businessId"`
+	LocationID          string  `json:"locationId"`
+	OrderType           string  `json:"orderType"`
+	RequestedPickupTime *string `json:"requestedPickupTime,omitempty"`
+	EstimatedReadyAt    *string `json:"estimatedReadyAt"` // asap only, null otherwise (MO-010)
+	Status              string  `json:"status"`
 	// StatusReason / StatusNote say why an order was cancelled (MO-028).
 	// Both are always sent and are null unless status is cancelled.
 	StatusReason *string `json:"statusReason"`
@@ -122,20 +122,20 @@ type orderWithItemsResponse struct {
 	// CustomerFirstName is joined from customers at read time (MO-028).
 	// null when the customer blocked sharing with this business or has no
 	// name; the UI shows "Guest".
-	CustomerFirstName  *string `json:"customerFirstName"`
-	SubtotalMinorUnits int     `json:"subtotalMinorUnits"`
-	TaxMinorUnits       int                     `json:"taxMinorUnits"`
-	TaxBreakdown        []taxBreakdownEntryResp `json:"taxBreakdown"`
-	TaxProvider         *string                 `json:"taxProvider"`
-	FeesMinorUnits      int                     `json:"feesMinorUnits"`
-	TipMinorUnits       int                     `json:"tipMinorUnits"`
-	TotalMinorUnits     int                     `json:"totalMinorUnits"`
-	CurrencyCode        string                  `json:"currencyCode"`
-	PaymentProvider     string                  `json:"paymentProvider"`
-	PaymentIntentID     string                  `json:"paymentIntentId"`
-	PaymentStatus       string                  `json:"paymentStatus"`
-	CreatedAt           string                  `json:"createdAt"`
-	UpdatedAt           string                  `json:"updatedAt"`
+	CustomerFirstName  *string                 `json:"customerFirstName"`
+	SubtotalMinorUnits int                     `json:"subtotalMinorUnits"`
+	TaxMinorUnits      int                     `json:"taxMinorUnits"`
+	TaxBreakdown       []taxBreakdownEntryResp `json:"taxBreakdown"`
+	TaxProvider        *string                 `json:"taxProvider"`
+	FeesMinorUnits     int                     `json:"feesMinorUnits"`
+	TipMinorUnits      int                     `json:"tipMinorUnits"`
+	TotalMinorUnits    int                     `json:"totalMinorUnits"`
+	CurrencyCode       string                  `json:"currencyCode"`
+	PaymentProvider    string                  `json:"paymentProvider"`
+	PaymentIntentID    string                  `json:"paymentIntentId"`
+	PaymentStatus      string                  `json:"paymentStatus"`
+	CreatedAt          string                  `json:"createdAt"`
+	UpdatedAt          string                  `json:"updatedAt"`
 	// StatusUpdatedAt is when the order last changed (MO-024). It's the same
 	// value as updatedAt; the Orders screen uses it for "Ready 5 min ago".
 	StatusUpdatedAt string `json:"statusUpdatedAt"`
