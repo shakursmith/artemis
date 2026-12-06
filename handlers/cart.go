@@ -311,7 +311,7 @@ func (h *CartHandler) HandleAddLineItem(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Look for an existing line with the same item + modifier set.
-	existingID, err := findMatchingLineItem(tx, cartID, req.ItemID, modIDs)
+	existingID, err := findMatchingLineItem(tx, cartID, req.ItemID, modIDs, "")
 	if err != nil {
 		log.Printf("❌ Failed to look up existing line item: %v", err)
 		writeError(w, http.StatusInternalServerError, "Failed to add line item")
@@ -392,14 +392,16 @@ func (h *CartHandler) HandleAddLineItem(w http.ResponseWriter, r *http.Request) 
 // One query fetches every candidate line for this item together with its
 // modifier IDs (LEFT JOIN so lines with no modifiers still appear); we then
 // group and compare in Go. Carts are small, so this is cheap.
-func findMatchingLineItem(tx *sql.Tx, cartID, itemID string, wantModIDs []string) (string, error) {
+//
+// excludeLineID (may be "") is skipped, so an edited line never matches itself.
+func findMatchingLineItem(tx *sql.Tx, cartID, itemID string, wantModIDs []string, excludeLineID string) (string, error) {
 	rows, err := tx.Query(`
 		SELECT li.id, m.modifier_id
 		FROM cart_line_items li
 		LEFT JOIN cart_line_item_modifiers m ON m.cart_line_item_id = li.id
-		WHERE li.cart_id = ? AND li.item_id = ?
+		WHERE li.cart_id = ? AND li.item_id = ? AND li.id != ?
 		ORDER BY li.created_at, li.rowid
-	`, cartID, itemID)
+	`, cartID, itemID, excludeLineID)
 	if err != nil {
 		return "", err
 	}
@@ -444,8 +446,30 @@ func normalizeModifierIDs(ids []string) []string {
 	return slices.Compact(out)
 }
 
+// updateLineItemResponse is the PUT /line-item response: the enriched line plus
+// MergedIntoLineItemID, which is set ONLY when the edit made this line identical
+// to another one and the two were folded together. In that case the line at the
+// path ID no longer exists; the returned line (id == MergedIntoLineItemID) is the
+// survivor, and clients should refresh the cart.
+type updateLineItemResponse struct {
+	cartLineItemResp
+	MergedIntoLineItemID string `json:"mergedIntoLineItemId,omitempty"`
+}
+
 // HandleUpdateLineItem updates the quantity or modifiers of a cart line item.
 // PUT /api/cart/{cartId}/line-item/{lineItemId}
+//
+// Merge-on-update (contracts/cart-checkout.yaml, "Editing Items: Merge on Update"):
+//   - `modifiers` omitted (null) → the line keeps its current modifiers; this is
+//     a quantity-only edit and never merges.
+//   - `modifiers` present and its normalized set differs from the line's current
+//     set → we look for ANOTHER line with the same itemId + new modifier set. If
+//     one exists, the edited line's new quantity is added to it, the edited line
+//     is deleted, and the survivor is returned with mergedIntoLineItemId set.
+//   - Otherwise the line is updated in place (quantity replaced, modifiers replaced).
+//
+// Everything (lookup + writes) happens in ONE transaction, so an error at any
+// step rolls back and leaves no half-merged state.
 func (h *CartHandler) HandleUpdateLineItem(w http.ResponseWriter, r *http.Request) {
 	cartID := r.PathValue("cartId")
 	lineItemID := r.PathValue("lineItemId")
@@ -455,7 +479,9 @@ func (h *CartHandler) HandleUpdateLineItem(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Parse request body
+	// Parse request body. We need to tell "modifiers omitted/null" apart from
+	// "modifiers: []": encoding/json leaves the slice nil when the key is
+	// missing or null, and allocates an empty (non-nil) slice for [].
 	var req struct {
 		Quantity  int `json:"quantity"`
 		Modifiers []struct {
@@ -472,73 +498,170 @@ func (h *CartHandler) HandleUpdateLineItem(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Check if line item exists and belongs to this cart
-	lineItem, err := h.getLineItemByID(lineItemID)
+	tx, err := h.DB.Begin()
 	if err != nil {
-		if isNotFound(err) {
-			writeError(w, http.StatusNotFound, "Line item not found")
-			return
-		}
+		log.Printf("❌ Failed to begin update-line-item transaction: %v", err)
+		writeError(w, http.StatusInternalServerError, "Failed to update line item")
+		return
+	}
+	// Rollback is a no-op once Commit has succeeded, so this is always safe.
+	defer tx.Rollback()
+
+	now := time.Now().UTC()
+
+	// Touch the cart first: like HandleAddLineItem, this takes SQLite's write
+	// lock up front so a concurrent add/edit on the same cart can't interleave
+	// between our match lookup and our writes. 0 rows → cart doesn't exist.
+	res, err := tx.Exec(`UPDATE carts SET updated_at = ? WHERE id = ?`, now, cartID)
+	if err != nil {
+		log.Printf("❌ Failed to touch cart: %v", err)
+		writeError(w, http.StatusInternalServerError, "Failed to update line item")
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeError(w, http.StatusNotFound, "Line item not found")
+		return
+	}
+
+	// Load the line (scoped to this cart, so a line from another cart is a 404).
+	var itemID string
+	err = tx.QueryRow(`SELECT item_id FROM cart_line_items WHERE id = ? AND cart_id = ?`,
+		lineItemID, cartID).Scan(&itemID)
+	if err == sql.ErrNoRows {
+		writeError(w, http.StatusNotFound, "Line item not found")
+		return
+	}
+	if err != nil {
 		log.Printf("❌ Failed to get line item: %v", err)
 		writeError(w, http.StatusInternalServerError, "Failed to get line item")
 		return
 	}
 
-	if lineItem.CartID != cartID {
-		writeError(w, http.StatusNotFound, "Line item not found")
-		return
-	}
+	// Work out whether the modifier set actually changes. Only a real change
+	// can make this line identical to another one; quantity-only edits
+	// (modifiers omitted, or the same set resent) never merge.
+	modifiersChanged := false
+	var newModIDs []string
+	if req.Modifiers != nil {
+		raw := make([]string, 0, len(req.Modifiers))
+		for _, m := range req.Modifiers {
+			raw = append(raw, m.ModifierID)
+		}
+		newModIDs = normalizeModifierIDs(raw)
 
-	// Update line item quantity
-	updateQuery := `UPDATE cart_line_items SET quantity = ?, updated_at = ? WHERE id = ?`
-	_, err = h.DB.Exec(updateQuery, req.Quantity, time.Now().UTC(), lineItemID)
-	if err != nil {
-		log.Printf("❌ Failed to update line item: %v", err)
-		writeError(w, http.StatusInternalServerError, "Failed to update line item")
-		return
-	}
-
-	// Delete existing modifiers
-	deleteModsQuery := `DELETE FROM cart_line_item_modifiers WHERE cart_line_item_id = ?`
-	_, err = h.DB.Exec(deleteModsQuery, lineItemID)
-	if err != nil {
-		log.Printf("❌ Failed to delete old modifiers: %v", err)
-		writeError(w, http.StatusInternalServerError, "Failed to update modifiers")
-		return
-	}
-
-	// Add new modifiers
-	for _, mod := range req.Modifiers {
-		modID := uuid.NewString()
-		modQuery := `
-			INSERT INTO cart_line_item_modifiers (id, cart_line_item_id, modifier_id)
-			VALUES (?, ?, ?)
-		`
-		_, err = h.DB.Exec(modQuery, modID, lineItemID, mod.ModifierID)
+		currentModIDs, err := lineModifierIDs(tx, lineItemID)
 		if err != nil {
-			log.Printf("❌ Failed to add modifier: %v", err)
-			writeError(w, http.StatusInternalServerError, "Failed to add modifier")
+			log.Printf("❌ Failed to load current modifiers: %v", err)
+			writeError(w, http.StatusInternalServerError, "Failed to update line item")
+			return
+		}
+		modifiersChanged = !slices.Equal(newModIDs, currentModIDs)
+	}
+
+	mergedInto := ""
+	if modifiersChanged {
+		mergedInto, err = findMatchingLineItem(tx, cartID, itemID, newModIDs, lineItemID)
+		if err != nil {
+			log.Printf("❌ Failed to look up matching line item: %v", err)
+			writeError(w, http.StatusInternalServerError, "Failed to update line item")
 			return
 		}
 	}
 
-	// Update cart's updated_at timestamp
-	updateCartQuery := `UPDATE carts SET updated_at = ? WHERE id = ?`
-	_, err = h.DB.Exec(updateCartQuery, time.Now().UTC(), cartID)
-	if err != nil {
-		log.Printf("❌ Failed to update cart timestamp: %v", err)
+	if mergedInto != "" {
+		// Merge: survivor gets its own quantity + the edited line's NEW quantity
+		// (PUT quantity replaces, so the new value is what the user wants to add).
+		if _, err := tx.Exec(
+			`UPDATE cart_line_items SET quantity = quantity + ?, updated_at = ? WHERE id = ?`,
+			req.Quantity, now, mergedInto,
+		); err != nil {
+			log.Printf("❌ Failed to merge line item: %v", err)
+			writeError(w, http.StatusInternalServerError, "Failed to update line item")
+			return
+		}
+		// Delete the edited line's modifiers explicitly (don't rely on
+		// ON DELETE CASCADE / foreign_keys pragma), then the line itself.
+		if _, err := tx.Exec(`DELETE FROM cart_line_item_modifiers WHERE cart_line_item_id = ?`, lineItemID); err != nil {
+			log.Printf("❌ Failed to delete merged line's modifiers: %v", err)
+			writeError(w, http.StatusInternalServerError, "Failed to update line item")
+			return
+		}
+		if _, err := tx.Exec(`DELETE FROM cart_line_items WHERE id = ?`, lineItemID); err != nil {
+			log.Printf("❌ Failed to delete merged line: %v", err)
+			writeError(w, http.StatusInternalServerError, "Failed to update line item")
+			return
+		}
+	} else {
+		// No merge: update in place.
+		if _, err := tx.Exec(
+			`UPDATE cart_line_items SET quantity = ?, updated_at = ? WHERE id = ?`,
+			req.Quantity, now, lineItemID,
+		); err != nil {
+			log.Printf("❌ Failed to update line item: %v", err)
+			writeError(w, http.StatusInternalServerError, "Failed to update line item")
+			return
+		}
+		// Replace modifiers only when the client sent them. We store the
+		// normalized set so stored rows always equal what merge compares.
+		if req.Modifiers != nil {
+			if _, err := tx.Exec(`DELETE FROM cart_line_item_modifiers WHERE cart_line_item_id = ?`, lineItemID); err != nil {
+				log.Printf("❌ Failed to delete old modifiers: %v", err)
+				writeError(w, http.StatusInternalServerError, "Failed to update modifiers")
+				return
+			}
+			for _, modID := range newModIDs {
+				if _, err := tx.Exec(`
+					INSERT INTO cart_line_item_modifiers (id, cart_line_item_id, modifier_id)
+					VALUES (?, ?, ?)
+				`, uuid.NewString(), lineItemID, modID); err != nil {
+					log.Printf("❌ Failed to add modifier: %v", err)
+					writeError(w, http.StatusInternalServerError, "Failed to add modifier")
+					return
+				}
+			}
+		}
 	}
 
-	// Re-read the line through the same enrichment path as GET /cart so the
-	// response carries names, prices and availability.
-	resp, err := h.getEnrichedLineItem(cartID, lineItemID)
+	if err := tx.Commit(); err != nil {
+		log.Printf("❌ Failed to commit update-line-item transaction: %v", err)
+		writeError(w, http.StatusInternalServerError, "Failed to update line item")
+		return
+	}
+
+	// Re-read through the same enrichment path as GET /cart (after commit).
+	returnID := lineItemID
+	if mergedInto != "" {
+		returnID = mergedInto
+	}
+	line, err := h.getEnrichedLineItem(cartID, returnID)
 	if err != nil {
 		log.Printf("❌ Failed to get updated line item: %v", err)
 		writeError(w, http.StatusInternalServerError, "Failed to get updated line item")
 		return
 	}
 
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, updateLineItemResponse{cartLineItemResp: line, MergedIntoLineItemID: mergedInto})
+}
+
+// lineModifierIDs returns the normalized modifier set currently stored on a line.
+func lineModifierIDs(tx *sql.Tx, lineItemID string) ([]string, error) {
+	rows, err := tx.Query(`SELECT modifier_id FROM cart_line_item_modifiers WHERE cart_line_item_id = ?`, lineItemID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return normalizeModifierIDs(ids), nil
 }
 
 // HandleDeleteLineItem removes a line item from the cart.

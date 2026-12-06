@@ -667,3 +667,176 @@ func TestNormalizeModifierIDs(t *testing.T) {
 		t.Errorf("nil should normalize to empty non-nil slice, got %#v", got)
 	}
 }
+
+// =============================================================================
+// MO-016: Merge-on-update
+// =============================================================================
+
+// update PUTs a raw JSON body to the line and returns status + decoded body.
+func (f *cartFixture) update(t *testing.T, lineID, body string) (int, updateLineItemResponse) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPut, "/x", bytes.NewBufferString(body))
+	req.SetPathValue("cartId", f.cartID)
+	req.SetPathValue("lineItemId", lineID)
+	w := httptest.NewRecorder()
+	f.h.HandleUpdateLineItem(w, req)
+	var resp updateLineItemResponse
+	json.NewDecoder(bytes.NewReader(w.Body.Bytes())).Decode(&resp)
+	if w.Code != http.StatusOK {
+		t.Logf("PUT body: %s", w.Body.String())
+	}
+	return w.Code, resp
+}
+
+// modsJSON builds a `"modifiers": [...]` body fragment.
+func modsJSON(ids ...string) string {
+	mods := make([]map[string]string, 0, len(ids))
+	for _, id := range ids {
+		mods = append(mods, map[string]string{"modifierId": id})
+	}
+	b, _ := json.Marshal(mods)
+	return string(b)
+}
+
+func TestUpdateLineItem_EditToMatchMerges(t *testing.T) {
+	f := newCartFixture(t)
+	_, large := f.add(t, f.itemID, 2, f.largeID) // survivor (older)
+	_, oat := f.add(t, f.itemID, 1, f.oatID)     // will be edited to Large
+
+	code, resp := f.update(t, oat.ID, `{"quantity": 3, "modifiers": `+modsJSON(f.largeID)+`}`)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", code)
+	}
+	// Response is the surviving line and says so.
+	if resp.ID != large.ID || resp.MergedIntoLineItemID != large.ID {
+		t.Errorf("expected survivor %s with mergedIntoLineItemId, got id=%s merged=%q", large.ID, resp.ID, resp.MergedIntoLineItemID)
+	}
+	if resp.Quantity != 5 { // 2 + new quantity 3
+		t.Errorf("expected summed quantity 5, got %d", resp.Quantity)
+	}
+	// (450 + 100) * 5 = 2750 — response is enriched.
+	if resp.LineTotalMinorUnits != 2750 || resp.ItemName != "Latte" {
+		t.Errorf("merged response not enriched: %+v", resp.cartLineItemResp)
+	}
+
+	cart := f.get(t)
+	if len(cart.LineItems) != 1 || cart.LineItems[0].ID != large.ID || cart.LineItems[0].Quantity != 5 {
+		t.Fatalf("expected one line %s qty 5, got %+v", large.ID, cart.LineItems)
+	}
+	// Edited row's modifiers are gone too (no orphans).
+	var n int
+	f.db.QueryRow(`SELECT COUNT(*) FROM cart_line_item_modifiers WHERE cart_line_item_id = ?`, oat.ID).Scan(&n)
+	if n != 0 {
+		t.Errorf("expected edited line's modifiers deleted, found %d", n)
+	}
+}
+
+func TestUpdateLineItem_ModifierOrderDoesNotMatterForMerge(t *testing.T) {
+	f := newCartFixture(t)
+	_, both := f.add(t, f.itemID, 1, f.largeID, f.oatID)
+	_, plain := f.add(t, f.itemID, 1)
+
+	// Reversed order + a duplicate still equals {Large, Oat}.
+	code, resp := f.update(t, plain.ID, `{"quantity": 2, "modifiers": `+modsJSON(f.oatID, f.largeID, f.oatID)+`}`)
+	if code != http.StatusOK || resp.ID != both.ID || resp.Quantity != 3 || resp.MergedIntoLineItemID == "" {
+		t.Fatalf("expected merge into %s qty 3, got %d %+v", both.ID, code, resp)
+	}
+	if got := len(f.get(t).LineItems); got != 1 {
+		t.Errorf("expected 1 line, got %d", got)
+	}
+}
+
+func TestUpdateLineItem_UniqueModifierSetDoesNotMerge(t *testing.T) {
+	f := newCartFixture(t)
+	f.add(t, f.itemID, 1, f.largeID)
+	_, oat := f.add(t, f.itemID, 1, f.oatID)
+
+	// {Large, Oat} matches neither existing line.
+	code, resp := f.update(t, oat.ID, `{"quantity": 4, "modifiers": `+modsJSON(f.largeID, f.oatID)+`}`)
+	if code != http.StatusOK || resp.ID != oat.ID || resp.Quantity != 4 || resp.MergedIntoLineItemID != "" {
+		t.Fatalf("expected in-place update of %s, got %d %+v", oat.ID, code, resp)
+	}
+	if len(resp.Modifiers) != 2 {
+		t.Errorf("expected 2 modifiers after update, got %+v", resp.Modifiers)
+	}
+	if got := len(f.get(t).LineItems); got != 2 {
+		t.Errorf("expected 2 lines, got %d", got)
+	}
+}
+
+func TestUpdateLineItem_QuantityOnlyNeverMerges(t *testing.T) {
+	f := newCartFixture(t)
+	_, a := f.add(t, f.itemID, 1, f.largeID)
+
+	// Simulate legacy duplicate data: a second identical line inserted directly
+	// (POST would have merged it). A quantity-only edit must still not fold them.
+	mustExec(t, f.db, `INSERT INTO cart_line_items (id, cart_id, item_id, quantity, created_at, updated_at)
+		VALUES ('dup-line', ?, ?, 1, datetime('now'), datetime('now'))`, f.cartID, f.itemID)
+	mustExec(t, f.db, `INSERT INTO cart_line_item_modifiers (id, cart_line_item_id, modifier_id)
+		VALUES ('dup-mod', 'dup-line', ?)`, f.largeID)
+
+	// 1) modifiers omitted entirely → keep current modifiers, no merge.
+	code, resp := f.update(t, a.ID, `{"quantity": 4}`)
+	if code != http.StatusOK || resp.ID != a.ID || resp.Quantity != 4 || resp.MergedIntoLineItemID != "" {
+		t.Fatalf("omitted modifiers: expected in-place update, got %d %+v", code, resp)
+	}
+	if len(resp.Modifiers) != 1 || resp.Modifiers[0].ModifierID != f.largeID {
+		t.Errorf("omitted modifiers should keep Large, got %+v", resp.Modifiers)
+	}
+
+	// 2) same modifier set resent → still a quantity-only edit, no merge.
+	code, resp = f.update(t, a.ID, `{"quantity": 6, "modifiers": `+modsJSON(f.largeID)+`}`)
+	if code != http.StatusOK || resp.ID != a.ID || resp.Quantity != 6 || resp.MergedIntoLineItemID != "" {
+		t.Fatalf("same modifiers: expected in-place update, got %d %+v", code, resp)
+	}
+	if got := len(f.get(t).LineItems); got != 2 {
+		t.Errorf("expected both lines to remain, got %d", got)
+	}
+}
+
+func TestUpdateLineItem_MergeIsAtomicOnError(t *testing.T) {
+	f := newCartFixture(t)
+	_, large := f.add(t, f.itemID, 2, f.largeID)
+	_, oat := f.add(t, f.itemID, 1, f.oatID)
+
+	// Make the final DELETE of the edited line fail, AFTER the survivor's
+	// quantity has already been bumped inside the transaction.
+	mustExec(t, f.db, `CREATE TRIGGER fail_line_delete BEFORE DELETE ON cart_line_items
+		BEGIN SELECT RAISE(ABORT, 'boom'); END`)
+
+	code, _ := f.update(t, oat.ID, `{"quantity": 3, "modifiers": `+modsJSON(f.largeID)+`}`)
+	if code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d", code)
+	}
+
+	// Nothing changed: survivor still qty 2, edited line still exists with Oat.
+	cart := f.get(t)
+	if len(cart.LineItems) != 2 {
+		t.Fatalf("expected 2 lines after rollback, got %+v", cart.LineItems)
+	}
+	for _, li := range cart.LineItems {
+		switch li.ID {
+		case large.ID:
+			if li.Quantity != 2 {
+				t.Errorf("survivor quantity changed despite rollback: %d", li.Quantity)
+			}
+		case oat.ID:
+			if li.Quantity != 1 || len(li.Modifiers) != 1 || li.Modifiers[0].ModifierID != f.oatID {
+				t.Errorf("edited line changed despite rollback: %+v", li)
+			}
+		}
+	}
+}
+
+func TestUpdateLineItem_LineFromOtherCartIs404(t *testing.T) {
+	f := newCartFixture(t)
+	_, li := f.add(t, f.itemID, 1)
+	req := httptest.NewRequest(http.MethodPut, "/x", bytes.NewBufferString(`{"quantity": 2}`))
+	req.SetPathValue("cartId", "some-other-cart")
+	req.SetPathValue("lineItemId", li.ID)
+	w := httptest.NewRecorder()
+	f.h.HandleUpdateLineItem(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("expected 404, got %d", w.Code)
+	}
+}
