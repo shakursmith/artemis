@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pantheon/artemis/db"
+	"github.com/pantheon/artemis/pickup"
 	"github.com/pantheon/artemis/tax"
 )
 
@@ -30,7 +31,8 @@ type OrderHandler struct {
 	// Defaults to the manual provider; main.go should set it to the same
 	// provider the quote handler uses.
 	Tax tax.TaxProvider
-	// now is overridable in tests (quote expiry); nil means time.Now.
+	// now is overridable in tests (quote expiry, pickup validation and
+	// estimatedReadyAt); nil means time.Now.
 	now func() time.Time
 }
 
@@ -100,6 +102,7 @@ type orderWithItemsResponse struct {
 	LocationID          string                  `json:"locationId"`
 	OrderType           string                  `json:"orderType"`
 	RequestedPickupTime *string                 `json:"requestedPickupTime,omitempty"`
+	EstimatedReadyAt    *string                 `json:"estimatedReadyAt"` // asap only, null otherwise (MO-010)
 	Status              string                  `json:"status"`
 	SubtotalMinorUnits  int                     `json:"subtotalMinorUnits"`
 	TaxMinorUnits       int                     `json:"taxMinorUnits"`
@@ -257,6 +260,9 @@ func (h *OrderHandler) HandleCreateOrder(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusBadRequest, "Invalid requestedPickupTime format, must be RFC3339")
 			return
 		}
+		// Store in UTC: the response layout appends a literal "Z", so an
+		// offset time would otherwise be echoed back with the wrong instant.
+		t = t.UTC()
 		requestedPickupTime = &t
 	}
 
@@ -349,6 +355,15 @@ func (h *OrderHandler) HandleCreateOrder(w http.ResponseWriter, r *http.Request)
 	// (subtotal + tax + fees) was fixed by the quote.
 	total := quote.TotalBeforeTipMinorUnits + tip
 
+	// Pickup validation (contracts/cart-checkout.yaml "Pickup Validation on
+	// Create Order", MO-010). Runs after the plain-400 request checks above
+	// but BEFORE claimQuote and any payment call: a 409/422 means nothing was
+	// charged, the quote is still usable, and the cart is untouched.
+	estimatedReadyAt, ok := h.validatePickup(w, cart.ID, req.LocationID, req.OrderType, requestedPickupTime)
+	if !ok {
+		return
+	}
+
 	// --- 4. Payment -------------------------------------------------------------
 	// Claim the quote atomically BEFORE charging, so two concurrent submits
 	// can't both pay. If anything after this fails, the claim is released so
@@ -401,6 +416,7 @@ func (h *OrderHandler) HandleCreateOrder(w http.ResponseWriter, r *http.Request)
 		LocationID:          req.LocationID,
 		OrderType:           req.OrderType,
 		RequestedPickupTime: requestedPickupTime,
+		EstimatedReadyAt:    estimatedReadyAt,
 		Status:              "pending",
 		SubtotalMinorUnits:  quote.SubtotalMinorUnits,
 		TaxMinorUnits:       quote.TaxMinorUnits,
@@ -628,13 +644,13 @@ func (h *OrderHandler) insertOrder(order *db.Order, lines []cartLineItemResp, qu
 	defer tx.Rollback() // no-op after Commit
 
 	_, err = tx.Exec(`
-		INSERT INTO orders (id, customer_id, business_id, location_id, order_type, requested_pickup_time, status,
+		INSERT INTO orders (id, customer_id, business_id, location_id, order_type, requested_pickup_time, estimated_ready_at, status,
 			subtotal_minor_units, tax_minor_units, fees_minor_units, tip_minor_units, total_minor_units,
 			tax_breakdown, tax_provider, quote_id, currency_code,
 			payment_provider, payment_intent_id, payment_status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, order.ID, order.CustomerID, order.BusinessID, order.LocationID, order.OrderType, order.RequestedPickupTime,
-		order.Status, order.SubtotalMinorUnits, order.TaxMinorUnits, order.FeesMinorUnits, order.TipMinorUnits,
+		order.EstimatedReadyAt, order.Status, order.SubtotalMinorUnits, order.TaxMinorUnits, order.FeesMinorUnits, order.TipMinorUnits,
 		order.TotalMinorUnits, order.TaxBreakdown, order.TaxProvider, order.QuoteID, order.CurrencyCode,
 		order.PaymentProvider, order.PaymentIntentID, order.PaymentStatus, order.CreatedAt, order.UpdatedAt)
 	if err != nil {
@@ -1067,6 +1083,94 @@ func (h *OrderHandler) HandleOrderEventsSSE(w http.ResponseWriter, r *http.Reque
 	}
 }
 
+// pickupErrorResponse is the cart-checkout Error schema for POST /orders
+// pickup failures: the usual `error` plus code, reason and context fields.
+type pickupErrorResponse struct {
+	Error                 string  `json:"error"`
+	Code                  string  `json:"code"`
+	Reason                string  `json:"reason"`
+	PickupPausedUntil     *string `json:"pickupPausedUntil,omitempty"`
+	EarliestScheduledSlot *string `json:"earliestScheduledSlot"`
+}
+
+// Human-readable messages per reason (contract examples).
+var pickupReasonMessages = map[string]string{
+	pickup.ReasonPaused:              "Pickup is paused at this location",
+	pickup.ReasonClosed:              "This location is closed",
+	pickup.ReasonClosingSoon:         "Your order wouldn't be ready before closing",
+	pickup.ReasonNotOnSlotBoundary:   "Pickup time must be on a 15-minute slot",
+	pickup.ReasonBeforeEarliestSlot:  "Pickup time is earlier than the order can be ready",
+	pickup.ReasonOutsideOpeningHours: "Pickup time is outside opening hours",
+	pickup.ReasonTooFarAhead:         "Pickup time can be at most 7 days ahead",
+}
+
+// validatePickup enforces the MO-009 pickup rules for a new order using the
+// same estimator as GET /cart/{id}/pickup-estimate:
+//
+//   - asap: 409 PICKUP_UNAVAILABLE when standardAvailable is false;
+//     otherwise returns the estimatedReadyAt to store on the order.
+//   - order-ahead: 422 INVALID_PICKUP_TIME with the first failed rule.
+//
+// It writes the error response itself and returns ok=false on failure.
+func (h *OrderHandler) validatePickup(w http.ResponseWriter, cartID, locationID, orderType string, requested *time.Time) (*time.Time, bool) {
+	location, err := db.GetLocation(h.DB, locationID)
+	if err != nil {
+		if isNotFound(err) {
+			writeError(w, http.StatusNotFound, "Location not found")
+		} else {
+			log.Printf("❌ Failed to load location %s: %v", locationID, err)
+			writeError(w, http.StatusInternalServerError, "Failed to load location")
+		}
+		return nil, false
+	}
+	settings, err := db.GetPickupSettings(h.DB, locationID)
+	if err != nil {
+		log.Printf("❌ Failed to load pickup settings for %s: %v", locationID, err)
+		writeError(w, http.StatusInternalServerError, "Failed to load pickup settings")
+		return nil, false
+	}
+
+	now := h.clock()
+	est, err := estimateForCart(h.DB, cartID, *settings, location, now)
+	if errors.Is(err, pickup.ErrNoLines) {
+		// Lines exist but none is available (sold out / deleted).
+		writeError(w, http.StatusBadRequest, "Cart has no available items")
+		return nil, false
+	}
+	if err != nil {
+		log.Printf("❌ Failed to compute pickup estimate for cart %s: %v", cartID, err)
+		writeError(w, http.StatusInternalServerError, "Failed to compute pickup estimate")
+		return nil, false
+	}
+
+	if orderType == "asap" {
+		if !est.StandardAvailable {
+			writeJSON(w, http.StatusConflict, pickupErrorResponse{
+				Error:                 pickupReasonMessages[est.UnavailableReason],
+				Code:                  codePickupUnavailable,
+				Reason:                est.UnavailableReason,
+				PickupPausedUntil:     formatUTCPtr(est.PickupPausedUntil),
+				EarliestScheduledSlot: formatUTCPtr(est.EarliestScheduledSlot),
+			})
+			return nil, false
+		}
+		ready := est.EstimatedReadyAt.UTC()
+		return &ready, true
+	}
+
+	// order-ahead
+	if reason := pickup.ValidateScheduledTime(*requested, est, location, now); reason != "" {
+		writeJSON(w, http.StatusUnprocessableEntity, pickupErrorResponse{
+			Error:                 pickupReasonMessages[reason],
+			Code:                  codeInvalidPickupTime,
+			Reason:                reason,
+			EarliestScheduledSlot: formatUTCPtr(est.EarliestScheduledSlot),
+		})
+		return nil, false
+	}
+	return nil, true
+}
+
 // Helper methods
 
 // getOrderByID fetches an order and its line items by order ID.
@@ -1094,7 +1198,7 @@ func (h *OrderHandler) getOrderByID(orderID string) (*db.Order, []orderLineItemR
 }
 
 // orderColumns is the SELECT list scanOrder expects, in order.
-const orderColumns = `id, customer_id, business_id, location_id, order_type, requested_pickup_time, status,
+const orderColumns = `id, customer_id, business_id, location_id, order_type, requested_pickup_time, estimated_ready_at, status,
 			subtotal_minor_units, tax_minor_units, fees_minor_units, tip_minor_units, total_minor_units,
 			tax_breakdown, tax_provider, quote_id, currency_code,
 			payment_provider, payment_intent_id, payment_status, created_at, updated_at`
@@ -1104,13 +1208,13 @@ func (h *OrderHandler) scanOrder(row interface {
 	Scan(dest ...interface{}) error
 }) (*db.Order, error) {
 	var order db.Order
-	var requestedPickupTime sql.NullTime
+	var requestedPickupTime, estimatedReadyAt sql.NullTime
 	var breakdown, taxProvider, quoteID sql.NullString
 
 	// Column order must match orderColumns.
 	err := row.Scan(
 		&order.ID, &order.CustomerID, &order.BusinessID, &order.LocationID,
-		&order.OrderType, &requestedPickupTime, &order.Status,
+		&order.OrderType, &requestedPickupTime, &estimatedReadyAt, &order.Status,
 		&order.SubtotalMinorUnits, &order.TaxMinorUnits, &order.FeesMinorUnits,
 		&order.TipMinorUnits, &order.TotalMinorUnits,
 		&breakdown, &taxProvider, &quoteID,
@@ -1123,6 +1227,9 @@ func (h *OrderHandler) scanOrder(row interface {
 
 	if requestedPickupTime.Valid {
 		order.RequestedPickupTime = &requestedPickupTime.Time
+	}
+	if estimatedReadyAt.Valid {
+		order.EstimatedReadyAt = &estimatedReadyAt.Time
 	}
 	// Orders placed before MO-019 have no breakdown / provider / quote.
 	order.TaxBreakdown = "[]"
@@ -1217,7 +1324,7 @@ func (h *OrderHandler) getOrderLineItemModifiers(orderLineItemID string) ([]orde
 func (h *OrderHandler) buildOrderWithItemsResponse(order *db.Order, lineItems []orderLineItemResp) orderWithItemsResponse {
 	var requestedPickupTime *string
 	if order.RequestedPickupTime != nil {
-		t := order.RequestedPickupTime.Format("2006-01-02T15:04:05Z")
+		t := order.RequestedPickupTime.UTC().Format("2006-01-02T15:04:05Z")
 		requestedPickupTime = &t
 	}
 
@@ -1237,6 +1344,7 @@ func (h *OrderHandler) buildOrderWithItemsResponse(order *db.Order, lineItems []
 		LocationID:          order.LocationID,
 		OrderType:           order.OrderType,
 		RequestedPickupTime: requestedPickupTime,
+		EstimatedReadyAt:    formatUTCPtr(order.EstimatedReadyAt),
 		Status:              order.Status,
 		SubtotalMinorUnits:  order.SubtotalMinorUnits,
 		TaxMinorUnits:       order.TaxMinorUnits,

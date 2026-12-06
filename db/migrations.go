@@ -651,6 +651,31 @@ func RunMigrations(db *sql.DB) error {
 		`ALTER TABLE locations ADD COLUMN tax_included_in_prices BOOLEAN NOT NULL DEFAULT 0`,
 		`ALTER TABLE locations ADD COLUMN tax_settings_updated_at DATETIME`,
 
+		// --- MO-010: pickup estimates (contracts/pickup.yaml "Migration notes") ---
+
+		// prep_time_minutes is how long an item takes to make. It drives the
+		// pickup estimate (the longest item in a cart sets the base time).
+		// NOT NULL DEFAULT 15 means every existing item gets 15 on upgrade.
+		`ALTER TABLE items ADD COLUMN prep_time_minutes INTEGER NOT NULL DEFAULT 15 CHECK (prep_time_minutes BETWEEN 1 AND 240)`,
+
+		// Pickup controls live directly on the locations table rather than in a
+		// separate location_pickup_settings table: there is exactly one set of
+		// settings per location, every location needs them, and plain columns
+		// with defaults mean "never configured" needs no special-case row or
+		// LEFT JOIN — a brand-new or pre-existing location simply reads the
+		// defaults (busy mode off, buffer 10, not paused).
+		`ALTER TABLE locations ADD COLUMN busy_mode_enabled BOOLEAN NOT NULL DEFAULT 0`,
+		// Default 10 so that flipping busy mode on does something immediately.
+		`ALTER TABLE locations ADD COLUMN busy_buffer_minutes INTEGER NOT NULL DEFAULT 10 CHECK (busy_buffer_minutes BETWEEN 0 AND 60 AND busy_buffer_minutes % 5 = 0)`,
+		// NULL = not paused. A past timestamp also means "not paused", so a
+		// pause expires on its own without a background job.
+		`ALTER TABLE locations ADD COLUMN pickup_paused_until DATETIME`,
+
+		// estimated_ready_at is the promised ready time for asap orders,
+		// computed once at order creation. NULL for order-ahead orders and for
+		// orders created before this column existed.
+		`ALTER TABLE orders ADD COLUMN estimated_ready_at DATETIME`,
+
 		// Order pricing from the checkout quote (MO-017 contract, MO-019).
 		// total_minor_units = subtotal + tax + fees + tip. Orders placed before
 		// this change get tip/fees 0, an empty breakdown and a NULL provider /

@@ -1663,9 +1663,28 @@ func CreateItem(db *sql.DB, categoryID, name string, description *string, priceM
 		IsAvailable:     isAvailable,
 		IsSoldOut:       isSoldOut,
 		DisplayOrder:    displayOrder,
+		// The INSERT doesn't set prep_time_minutes, so the column default
+		// (15, MO-010) applies. Use SetItemPrepTime to change it.
+		PrepTimeMinutes: DefaultItemPrepMinutes,
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}, nil
+}
+
+// DefaultItemPrepMinutes is the items.prep_time_minutes column default.
+const DefaultItemPrepMinutes = 15
+
+// SetItemPrepTime updates an item's prep time (1-240, enforced by the column
+// CHECK constraint). Used by seed data and tests.
+func SetItemPrepTime(db *sql.DB, itemID string, minutes int) error {
+	res, err := db.Exec("UPDATE items SET prep_time_minutes = ?, updated_at = ? WHERE id = ?", minutes, time.Now().UTC(), itemID)
+	if err != nil {
+		return fmt.Errorf("failed to set item prep time: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("item not found: %s", itemID)
+	}
+	return nil
 }
 
 // =============================================================================
@@ -1703,6 +1722,14 @@ func GetShopConfig(db *sql.DB, locationID string, customerID *string) (*ShopConf
 		// Compute the closing time for the current period
 		closesAt = getClosesAt(location)
 	}
+
+	// Step 3b: Pickup controls (busy mode / pause) from the locations table.
+	// isPaused is computed against the current time (MO-010).
+	pickupSettings, err := GetPickupSettings(db, locationID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load pickup settings for location %s: %w", locationID, err)
+	}
+	pickupResp := pickupSettings.Response(time.Now())
 
 	// Step 4: Build the structured address if fields are present.
 	// The address is null if no street is configured (bare minimum field).
@@ -1828,6 +1855,7 @@ func GetShopConfig(db *sql.DB, locationID string, customerID *string) (*ShopConf
 		LoyaltySummary: loyaltySummary,
 		WelcomeMessage: business.WelcomeMessage,
 		FeaturedItem:   GetFeaturedItem(db, business),
+		PickupSettings: &pickupResp,
 	}, nil
 }
 
